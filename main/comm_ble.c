@@ -63,6 +63,7 @@ static ble_tx_packet_t *send_current;
 static SemaphoreHandle_t send_mutex;
 static bool is_connected;
 static bool notify_enabled;
+static bool conn_itvl_requested;
 static uint16_t ble_current_mtu = DEFAULT_BLE_MTU;
 static uint16_t notify_conn_id = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t char2_handle;
@@ -185,6 +186,21 @@ static void send_queued_packets(struct ble_npl_event *event) {
 	ble_npl_callout_reset(&send_callout, 1);
 }
 
+// Ask the central for a short connection interval, which speeds up series of
+// request-response round trips like config, file and firmware transfers. 15 ms
+// is the only interval Apple allows as both minimum and maximum, and 6 s the only
+// supervision timeout in both its old and current range. The central may refuse
+// or pick a longer interval, and a later request from it replaces this one.
+static void request_short_conn_interval(void) {
+	struct ble_gap_upd_params params = {
+		.itvl_min = BLE_GAP_CONN_ITVL_MS(15),
+		.itvl_max = BLE_GAP_CONN_ITVL_MS(15),
+		.latency = 0,
+		.supervision_timeout = BLE_GAP_SUPERVISION_TIMEOUT_MS(6000),
+	};
+	ble_gap_update_params(notify_conn_id, &params);
+}
+
 static int gap_event_handler(struct ble_gap_event *event, void *arg) {
 	(void)arg;
 	switch (event->type) {
@@ -200,6 +216,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
 			notify_conn_id = event->connect.conn_handle;
 			ble_current_mtu = DEFAULT_BLE_MTU;
 			is_connected = true;
+			conn_itvl_requested = false;
 			LED_BLUE_ON();
 			if (backup.config.ble_mode == BLE_MODE_ENCRYPTED) {
 				comm_ble_host_secure(notify_conn_id);
@@ -229,6 +246,11 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
 		case BLE_GAP_EVENT_SUBSCRIBE:
 			if (event->subscribe.attr_handle == char2_handle) {
 				notify_enabled = event->subscribe.cur_notify;
+				// Only once per connection, so a later request from the central is not overridden
+				if (notify_enabled && !conn_itvl_requested && event->subscribe.conn_handle == notify_conn_id) {
+					conn_itvl_requested = true;
+					request_short_conn_interval();
+				}
 			}
 			break;
 		case BLE_GAP_EVENT_ADV_COMPLETE:
