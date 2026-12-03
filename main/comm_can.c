@@ -25,6 +25,13 @@
 #include "esp_twai.h"
 #include "esp_twai_onchip.h"
 #include "esp_attr.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "driver/gpio.h"
+#include "hal/twai_periph.h"
+#if SOC_TWAI_FD_SUPPORTED
+#include "hal/twaifd_ll.h"
+#endif
 #include "freertos/queue.h"
 #include "comm_can.h"
 #include "datatypes.h"
@@ -58,6 +65,15 @@ static psw_status psw_stat[CAN_STATUS_MSGS_TO_STORE];
 
 #define TXBUF_LEN 21
 
+// Bus-error storm guard, see can_error
+#define CAN_ERR_STORM_WINDOW_US		10000
+#define CAN_ERR_STORM_BITS_PER_ERR	10
+#define CAN_ERR_STORM_MIN_LIMIT		20
+#define CAN_ERR_STORM_BACKOFF_MS	50
+#define CAN_BUS_OFF_BACKOFF_MS		100
+#define CAN_RX_IDLE_BITS				7
+#define CAN_RX_WAIT_BITS				200
+
 typedef struct {
 	uint32_t identifier;
 	uint8_t data_length_code;
@@ -82,6 +98,12 @@ typedef struct {
 	volatile TickType_t recover_tick;
 	volatile bool recover_pending;
 	volatile int recovery_cnt;
+	int ctrl_id;
+	int err_win_limit;
+	volatile int64_t err_win_start;
+	volatile int err_win_cnt;
+	volatile bool err_storm;
+	volatile int err_storm_cnt;
 } can_state_t;
 
 static DRAM_ATTR can_state_t can_state;
@@ -658,6 +680,54 @@ static bool IRAM_ATTR can_state_change(
 	return wake == pdTRUE;
 }
 
+// Take the controller off the bus from the ISR, same as twai_hal_stop
+static void IRAM_ATTR can_ctrl_halt(int ctrl_id) {
+#if SOC_TWAI_FD_SUPPORTED
+	TWAIFD_LL_GET_HW(ctrl_id)->mode_settings.ena = 0;
+#else
+	twai_dev_t *hw = TWAI_LL_GET_HW(ctrl_id);
+	twai_ll_enter_reset_mode(hw);
+	twai_ll_set_mode(hw, true, false, false);
+	(void)twai_ll_get_and_clear_intrs(hw);
+#endif
+}
+
+// A stuck-dominant RX line, e.g. transceiver unpowered with the node running,
+// makes the controller raise bus-error interrupts back to back, which starves
+// all tasks on single-core targets. A working bus gives about one error
+// callback per frame at most. Halt the controller when a window has one per
+// CAN_ERR_STORM_BITS_PER_ERR bit times (at least CAN_ERR_STORM_MIN_LIMIT),
+// can_recover restarts the node when the bus is idle again.
+//
+// esp_timer is used as the RTOS tick stops during flash operations.
+static bool IRAM_ATTR can_error(twai_node_handle_t node, const twai_error_event_data_t *event, void *arg) {
+	can_state_t *state = arg;
+	BaseType_t wake = pdFALSE;
+
+	if (state->err_storm) {
+		// The ESP32 RX errata reset in the driver ISR restarts the controller
+		can_ctrl_halt(state->ctrl_id);
+		return false;
+	}
+
+	int64_t now = esp_timer_get_time();
+	if ((now - state->err_win_start) >= CAN_ERR_STORM_WINDOW_US) {
+		state->err_win_start = now;
+		state->err_win_cnt = 0;
+	}
+
+	if (++state->err_win_cnt >= state->err_win_limit && state->ctrl_id >= 0) {
+		can_ctrl_halt(state->ctrl_id);
+		state->err_storm = true;
+		state->err_storm_cnt++;
+		state->recover_tick = xTaskGetTickCountFromISR();
+		state->recover_pending = true;
+		xSemaphoreGiveFromISR(proc_sem, &wake);
+	}
+
+	return wake == pdTRUE;
+}
+
 static void can_reset_tx(can_state_t *state) {
 	xQueueReset(state->tx_free);
 	for (int i = 0; i < TXBUF_LEN; i++) {
@@ -673,6 +743,8 @@ static void can_node_stop(can_state_t *state) {
 		state->node = NULL;
 	}
 	state->recover_pending = false;
+	state->err_storm = false;
+	state->ctrl_id = -1;
 }
 
 static bool can_node_start_locked(can_state_t *state, int pin_tx, int pin_rx, uint32_t bitrate, bool reset_rx);
@@ -697,6 +769,47 @@ static bool can_node_start(can_state_t *state, int pin_tx, int pin_rx, uint32_t 
 	return res;
 }
 
+// Controller that drives pin_tx, or -1. The driver does not expose it.
+static int can_ctrl_find(int pin_tx) {
+#if SOC_TWAI_CONTROLLER_NUM == 1
+	(void)pin_tx;
+	return 0;
+#else
+	gpio_io_config_t io;
+	if (gpio_get_io_config(pin_tx, &io) != ESP_OK) {
+		return -1;
+	}
+	for (int i = 0; i < SOC_TWAI_CONTROLLER_NUM; i++) {
+		if (io.sig_out == twai_periph_signals[i].tx_sig) {
+			return i;
+		}
+	}
+	return -1;
+#endif
+}
+
+// True when RX stays recessive for CAN_RX_IDLE_BITS bit times within the time
+// of one frame. A working bus does that between frames, a stuck-dominant line
+// does not.
+static bool can_rx_idle(int pin_rx, uint32_t bitrate) {
+	int64_t idle_us = CAN_RX_IDLE_BITS * 1000000LL / bitrate + 1;
+	int64_t wait_us = CAN_RX_WAIT_BITS * 1000000LL / bitrate;
+	int64_t start = esp_timer_get_time();
+	int64_t last_low = start;
+	int64_t now;
+
+	do {
+		now = esp_timer_get_time();
+		if (!gpio_get_level(pin_rx)) {
+			last_low = now;
+		} else if ((now - last_low) >= idle_us) {
+			return true;
+		}
+	} while ((now - start) < wait_us);
+
+	return false;
+}
+
 static bool can_node_start_locked(can_state_t *state, int pin_tx, int pin_rx, uint32_t bitrate, bool reset_rx) {
 	can_node_stop(state);
 	if (reset_rx) {
@@ -715,9 +828,20 @@ static bool can_node_start_locked(can_state_t *state, int pin_tx, int pin_rx, ui
 		.on_rx_done = can_rx_done,
 		.on_tx_done = can_tx_done,
 		.on_state_change = can_state_change,
+		.on_error = can_error,
 	};
 	esp_err_t res = twai_new_node_onchip(&config, &state->node);
 	if (res == ESP_OK) {
+		state->ctrl_id = can_ctrl_find(pin_tx);
+		if (state->ctrl_id < 0) {
+			ESP_LOGW("comm_can", "TWAI controller not found, error storm guard is off");
+		}
+
+		int limit = (uint64_t)bitrate * CAN_ERR_STORM_WINDOW_US / 1000000 / CAN_ERR_STORM_BITS_PER_ERR;
+		state->err_win_limit = limit < CAN_ERR_STORM_MIN_LIMIT ? CAN_ERR_STORM_MIN_LIMIT : limit;
+		state->err_win_start = esp_timer_get_time();
+		state->err_win_cnt = 0;
+
 		res = twai_node_register_event_callbacks(state->node, &callbacks, state);
 	}
 	if (res == ESP_OK) {
@@ -737,10 +861,24 @@ static void can_recover(can_state_t *state) {
 	if (!state->recover_pending || !state->send_mutex || xSemaphoreTake(state->send_mutex, 0) != pdTRUE) {
 		return;
 	}
+	bool storm = state->err_storm;
+	TickType_t backoff = pdMS_TO_TICKS(storm ? CAN_ERR_STORM_BACKOFF_MS : CAN_BUS_OFF_BACKOFF_MS);
+	// can_rx_idle is a busy wait, keep it below 10 % at low bitrates
+	TickType_t backoff_min = pdMS_TO_TICKS(10 * CAN_RX_WAIT_BITS * 1000 / state->bitrate);
+	if (backoff < backoff_min) {
+		backoff = backoff_min;
+	}
 	if (state->recover_pending &&
-			(TickType_t)(xTaskGetTickCount() - state->recover_tick) >= pdMS_TO_TICKS(100)) {
-		if (can_node_start_locked(state, state->pin_tx, state->pin_rx, state->bitrate, false)) {
-			state->recovery_cnt++;
+			(TickType_t)(xTaskGetTickCount() - state->recover_tick) >= backoff) {
+		if (!can_rx_idle(state->pin_rx, state->bitrate)) {
+			// Bus still dead. A restart would start the next storm, and on the
+			// TWAI-FD controller twai_node_enable waits for an idle bus without
+			// a timeout.
+			state->recover_tick = xTaskGetTickCount();
+		} else if (can_node_start_locked(state, state->pin_tx, state->pin_rx, state->bitrate, false)) {
+			if (!storm) {
+				state->recovery_cnt++;
+			}
 		} else {
 			state->recover_tick = xTaskGetTickCount();
 			state->recover_pending = true;
@@ -1018,6 +1156,10 @@ void comm_can_stop(void) {
 
 int comm_can_get_rx_recovery_cnt(void) {
 	return can_state.recovery_cnt;
+}
+
+int comm_can_get_err_storm_cnt(void) {
+	return can_state.err_storm_cnt;
 }
 
 void comm_can_use_vesc_decoder(bool use_vesc_dec) {
@@ -1559,6 +1701,10 @@ bool comm_can2_is_running(void) {
 
 int comm_can2_get_rx_recovery_cnt(void) {
 	return can2_state.recovery_cnt;
+}
+
+int comm_can2_get_err_storm_cnt(void) {
+	return can2_state.err_storm_cnt;
 }
 
 void comm_can2_transmit_eid(uint32_t id, const uint8_t *data, uint8_t len) {
