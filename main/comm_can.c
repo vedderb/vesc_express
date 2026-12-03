@@ -69,7 +69,7 @@ static psw_status psw_stat[CAN_STATUS_MSGS_TO_STORE];
 #define CAN_ERR_STORM_WINDOW_US		10000
 #define CAN_ERR_STORM_BITS_PER_ERR	10
 #define CAN_ERR_STORM_MIN_LIMIT		20
-#define CAN_ERR_STORM_BACKOFF_MS	500
+#define CAN_ERR_STORM_BACKOFF_MS	50
 #define CAN_BUS_OFF_BACKOFF_MS		100
 #define CAN_RX_IDLE_BITS				7
 #define CAN_RX_WAIT_BITS				200
@@ -863,6 +863,11 @@ static void can_recover(can_state_t *state) {
 	}
 	bool storm = state->err_storm;
 	TickType_t backoff = pdMS_TO_TICKS(storm ? CAN_ERR_STORM_BACKOFF_MS : CAN_BUS_OFF_BACKOFF_MS);
+	// can_rx_idle is a busy wait, keep it below 10 % at low bitrates
+	TickType_t backoff_min = pdMS_TO_TICKS(10 * CAN_RX_WAIT_BITS * 1000 / state->bitrate);
+	if (backoff < backoff_min) {
+		backoff = backoff_min;
+	}
 	if (state->recover_pending &&
 			(TickType_t)(xTaskGetTickCount() - state->recover_tick) >= backoff) {
 		if (!can_rx_idle(state->pin_rx, state->bitrate)) {
