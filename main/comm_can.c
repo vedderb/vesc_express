@@ -96,9 +96,14 @@ static volatile bool stop_threads = false;
 static volatile bool status_running = false;
 
 static SemaphoreHandle_t ping_sem;
+// Held for a whole ping, so that pings from different tasks, e.g. a CAN scan
+// and LispBM, don't share ping_id and ping_sem.
+static SemaphoreHandle_t ping_mutex;
 static SemaphoreHandle_t proc_sem;
 static SemaphoreHandle_t status_sem;
 static volatile HW_TYPE ping_hw_last = HW_TYPE_VESC;
+// The CAN ID comm_can_ping waits for a pong from, or -1 when not pinging.
+static volatile int ping_id = -1;
 
 typedef struct {
 	uint8_t buffer[RX_BUFFER_NUM][RX_BUFFER_SIZE];
@@ -341,13 +346,19 @@ static void decode_msg(const can_decoder_t *dec, can_message_t *msg, bool is_rep
 				if (rx != &can_rx_state || !ping_sem) {
 					break;
 				}
-				// data8[0]; // Sender ID
-				xSemaphoreGive(ping_sem);
+				// Only a pong from the pinged ID counts. One that comes after
+				// its ping timed out would otherwise count for the next ping,
+				// to another ID.
+				if (len < 1 || data8[0] != ping_id) {
+					break;
+				}
+				// Set before the give, which wakes comm_can_ping to read it.
 				if (len >= 2) {
 					ping_hw_last = data8[1];
 				} else {
 					ping_hw_last = HW_TYPE_VESC_BMS;
 				}
+				xSemaphoreGive(ping_sem);
 				break;
 
 			default:
@@ -971,6 +982,7 @@ void comm_can_start(int pin_tx, int pin_rx) {
 
 	if (!sem_init_done) {
 		ping_sem = xSemaphoreCreateBinary();
+		ping_mutex = xSemaphoreCreateMutex();
 		status_sem = xSemaphoreCreateBinary();
 		sem_init_done = true;
 	}
@@ -1180,17 +1192,26 @@ bool comm_can_ping(uint8_t controller_id, HW_TYPE *hw_type) {
 		return false;
 	}
 
+	xSemaphoreTake(ping_mutex, portMAX_DELAY);
+
+	// Drop a pong that arrived after an earlier ping timed out.
+	xSemaphoreTake(ping_sem, 0);
+	ping_id = controller_id;
+
 	uint8_t buffer[1];
 	buffer[0] = backup.config.controller_id;
 	comm_can_transmit_eid(controller_id | ((uint32_t)CAN_PACKET_PING << 8), buffer, 1);
 
 	bool ret = xSemaphoreTake(ping_sem, 10 / portTICK_PERIOD_MS) == pdTRUE;
+	ping_id = -1;
 
 	if (ret) {
 		if (hw_type) {
 			*hw_type = ping_hw_last;
 		}
 	}
+
+	xSemaphoreGive(ping_mutex);
 
 	return ret;
 }
