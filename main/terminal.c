@@ -193,8 +193,10 @@ void terminal_process_string(char *str) {
 		commands_printf("BLE Connected     : %d", comm_ble_is_connected());
 		commands_printf("Custom BLE Started: %d", custom_ble_started());
 		commands_printf("CAN RX Recoveries : %d", comm_can_get_rx_recovery_cnt());
+		commands_printf("CAN Error Storms  : %d", comm_can_get_err_storm_cnt());
 #if defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32S31)
 		commands_printf("CAN2 RX Recoveries: %d", comm_can2_get_rx_recovery_cnt());
+		commands_printf("CAN2 Error Storms : %d", comm_can2_get_err_storm_cnt());
 #endif
 
 		esp_ip4_addr_t ip = comm_wifi_get_ip();
