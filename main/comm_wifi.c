@@ -30,6 +30,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "freertos/event_groups.h"
 #include "esp_system.h"
 #include <errno.h>
@@ -77,6 +78,7 @@ static comm_wifi_event_cb_t event_listener = NULL;
 
 typedef struct {
 	PACKET_STATE_t *packet;
+	SemaphoreHandle_t send_mutex;
 	int socket;
 	esp_ip4_addr_t ip_client;
 } comm_state;
@@ -424,12 +426,19 @@ void comm_wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t eve
 	}
 }
 
+// Packets are sent from several tasks and share the buffer of the packet state
+static void send_packet(comm_state *comm, unsigned char *data, unsigned int len) {
+	xSemaphoreTake(comm->send_mutex, portMAX_DELAY);
+	packet_send_packet(data, len, comm->packet);
+	xSemaphoreGive(comm->send_mutex);
+}
+
 void comm_wifi_send_packet_local(unsigned char *data, unsigned int len) {
-	packet_send_packet(data, len, comm_local.packet);
+	send_packet(&comm_local, data, len);
 }
 
 void comm_wifi_send_packet_hub(unsigned char *data, unsigned int len) {
-	packet_send_packet(data, len, comm_hub.packet);
+	send_packet(&comm_hub, data, len);
 }
 
 static void send_raw(int sock, unsigned char *buffer, unsigned int len) {
@@ -556,12 +565,14 @@ void comm_wifi_init(void) {
 
 	if (backup.config.use_tcp_local) {
 		comm_local.packet = calloc(1, sizeof(PACKET_STATE_t));
+		comm_local.send_mutex = xSemaphoreCreateMutex();
 		packet_init(comm_wifi_send_raw_local, process_packet_local, comm_local.packet);
 		xTaskCreatePinnedToCore(tcp_task_local, "tcp_local", 3500, NULL, 8, NULL, tskNO_AFFINITY);
 	}
 
 	if (backup.config.use_tcp_hub) {
 		comm_hub.packet = calloc(1, sizeof(PACKET_STATE_t));
+		comm_hub.send_mutex = xSemaphoreCreateMutex();
 		packet_init(comm_wifi_send_raw_hub, process_packet_hub, comm_hub.packet);
 		xTaskCreatePinnedToCore(tcp_task_hub, "tcp_hub", 3500, NULL, 8, NULL, tskNO_AFFINITY);
 	}
