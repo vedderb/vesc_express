@@ -71,6 +71,7 @@ static PACKET_STATE_t *packet_state;
 static uint8_t *char1_str;
 static uint8_t *char2_str;
 static uint16_t char2_len = GATTS_CHAR_VAL_LEN_MAX;
+static uint16_t notify_len; // Bytes in char2_str that wait to be notified
 
 static const ble_uuid128_t ble_service_uuid128 = BLE_UUID128_INIT(
 	0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0, 0x93, 0xF3, 0xA3, 0xB5, 0x01, 0x00, 0x40, 0x6E);
@@ -148,6 +149,7 @@ static void send_queued_packets(struct ble_npl_event *event) {
 	if (!is_connected || !notify_enabled || char2_handle == 0) {
 		free(send_current);
 		send_current = NULL;
+		notify_len = 0;
 		ble_tx_packet_t *packet;
 		while (xQueueReceive(send_queue, &packet, 0) == pdTRUE) {
 			free(packet);
@@ -161,26 +163,34 @@ static void send_queued_packets(struct ble_npl_event *event) {
 			return;
 		}
 	}
-	if (!send_current && xQueueReceive(send_queue, &send_current, 0) != pdTRUE) {
-		return;
-	}
 	uint16_t mtu = ble_att_mtu(notify_conn_id);
 	ble_current_mtu = mtu > 3 ? mtu - 3 : DEFAULT_BLE_MTU;
 	if (ble_current_mtu > GATTS_CHAR_VAL_LEN_MAX) {
 		ble_current_mtu = GATTS_CHAR_VAL_LEN_MAX;
 	}
-	unsigned int remaining = send_current->len - send_current->pos;
-	uint16_t length = remaining > ble_current_mtu ? ble_current_mtu : remaining;
-	uint8_t *data = send_current->data + send_current->pos;
-	struct os_mbuf *om = ble_hs_mbuf_from_flat(data, length);
-	if (om && ble_gatts_notify_custom(notify_conn_id, char2_handle, om) == 0) {
-		memcpy(char2_str, data, length);
-		char2_len = length;
+	// A notification takes as many of the queued packets as fit, as the number of notifications in a
+	// connection event is limited. Many small packets, such as forwarded CAN frames, get through that way.
+	while (notify_len < ble_current_mtu && (send_current || xQueueReceive(send_queue, &send_current, 0) == pdTRUE)) {
+		unsigned int remaining = send_current->len - send_current->pos;
+		uint16_t length = ble_current_mtu - notify_len;
+		if (length > remaining) {
+			length = remaining;
+		}
+		memcpy(char2_str + notify_len, send_current->data + send_current->pos, length);
+		notify_len += length;
 		send_current->pos += length;
 		if (send_current->pos == send_current->len) {
 			free(send_current);
 			send_current = NULL;
 		}
+	}
+	if (notify_len == 0) {
+		return;
+	}
+	struct os_mbuf *om = ble_hs_mbuf_from_flat(char2_str, notify_len);
+	if (om && ble_gatts_notify_custom(notify_conn_id, char2_handle, om) == 0) {
+		char2_len = notify_len;
+		notify_len = 0;
 	}
 	// Yield to the host between fragments. Retry when transport buffers are full.
 	ble_npl_callout_reset(&send_callout, 1);
