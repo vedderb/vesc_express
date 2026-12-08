@@ -7290,6 +7290,14 @@ void lispif_load_vesc_extensions(bool main_found) {
 		lbm_dyn_lib_init();
 		lbm_array_extensions_init();
 		lbm_string_extensions_init();
+	} else {
+		// Booting from an image restores a library's symbol ID variables
+		// only for symbols that library added first. "left" is added by the
+		// display extensions before the string extensions, so str-find's
+		// copy would stay unset and (str-find s "/" 'left) would search from
+		// the left. Every name exists by now, so this only looks the IDs up
+		// and updates the extension pointers, and adds nothing to the image.
+		lbm_string_extensions_init();
 	}
 
 #if CONFIG_ESP_WIFI_ENABLED || CONFIG_ESP_WIFI_REMOTE_ENABLED
