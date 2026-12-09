@@ -6584,7 +6584,11 @@ lbm_value ext_image_save(lbm_value *args, lbm_uint argn) {
 	image_has_main:
 	r = r && lbm_image_save_extensions();
 	r = r && lbm_image_save_constant_heap_ix();
-	return r ? ENC_SYM_TRUE : ENC_SYM_NIL;
+	if (!r) {
+		lbm_set_error_reason((char*)lbm_error_str_flash_full);
+		return ENC_SYM_EERROR;
+	}
+	return ENC_SYM_TRUE;
 }
 
 static lbm_value ext_nvs_qml_list(lbm_value *args, lbm_uint argn) {
