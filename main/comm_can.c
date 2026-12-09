@@ -58,6 +58,9 @@ static psw_status psw_stat[CAN_STATUS_MSGS_TO_STORE];
 
 #define TXBUF_LEN 21
 
+// How long received frames are forwarded after it was asked for
+#define FWD_TIMEOUT_MS				3000
+
 typedef struct {
 	uint32_t identifier;
 	uint8_t data_length_code;
@@ -96,9 +99,14 @@ static volatile bool stop_threads = false;
 static volatile bool status_running = false;
 
 static SemaphoreHandle_t ping_sem;
+// Held for a whole ping, so that pings from different tasks, e.g. a CAN scan
+// and LispBM, don't share ping_id and ping_sem.
+static SemaphoreHandle_t ping_mutex;
 static SemaphoreHandle_t proc_sem;
 static SemaphoreHandle_t status_sem;
 static volatile HW_TYPE ping_hw_last = HW_TYPE_VESC;
+// The CAN ID comm_can_ping waits for a pong from, or -1 when not pinging.
+static volatile int ping_id = -1;
 
 typedef struct {
 	uint8_t buffer[RX_BUFFER_NUM][RX_BUFFER_SIZE];
@@ -119,6 +127,9 @@ static volatile bool use_vesc_decoder = true;
 
 static bool (*sid_callback)(uint32_t id, uint8_t *data, uint8_t len) = 0;
 static bool (*eid_callback)(uint32_t id, uint8_t *data, uint8_t len) = 0;
+
+static void (*volatile fwd_send)(unsigned char *data, unsigned int len) = 0;
+static volatile TickType_t fwd_tick = 0;
 
 #if defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32S31)
 static volatile bool can2_use_vesc_dec = true;
@@ -341,13 +352,19 @@ static void decode_msg(const can_decoder_t *dec, can_message_t *msg, bool is_rep
 				if (rx != &can_rx_state || !ping_sem) {
 					break;
 				}
-				// data8[0]; // Sender ID
-				xSemaphoreGive(ping_sem);
+				// Only a pong from the pinged ID counts. One that comes after
+				// its ping timed out would otherwise count for the next ping,
+				// to another ID.
+				if (len < 1 || data8[0] != ping_id) {
+					break;
+				}
+				// Set before the give, which wakes comm_can_ping to read it.
 				if (len >= 2) {
 					ping_hw_last = data8[1];
 				} else {
 					ping_hw_last = HW_TYPE_VESC_BMS;
 				}
+				xSemaphoreGive(ping_sem);
 				break;
 
 			default:
@@ -770,6 +787,27 @@ static void can_transmit(can_state_t *state, uint32_t id, const uint8_t *data, u
 	xSemaphoreGive(state->send_mutex);
 }
 
+static void fwd_frame(can_message_t *msg) {
+	void (*send)(unsigned char *data, unsigned int len) = fwd_send;
+	if (!send) {
+		return;
+	}
+
+	if (xTaskGetTickCount() - fwd_tick >= pdMS_TO_TICKS(FWD_TIMEOUT_MS)) {
+		fwd_send = 0;
+		return;
+	}
+
+	uint8_t buffer[14];
+	int32_t ind = 0;
+	buffer[ind++] = COMM_CAN_FWD_FRAME;
+	buffer_append_uint32(buffer, msg->identifier, &ind);
+	buffer[ind++] = msg->extd;
+	memcpy(buffer + ind, msg->data, msg->data_length_code);
+	ind += msg->data_length_code;
+	send(buffer, ind);
+}
+
 static void process_task(void *arg) {
 	for (;;) {
 		bool reclaim = can_state.recover_pending;
@@ -788,6 +826,8 @@ static void process_task(void *arg) {
 		can_message_t rx_message;
 		while (can_state.rx_queue && xQueueReceive(can_state.rx_queue, &rx_message, 0) == pdTRUE) {
 			can_message_t *msg = &rx_message;
+
+			fwd_frame(msg);
 
 			lispif_process_can(msg->identifier, msg->data, msg->data_length_code, msg->extd);
 
@@ -971,6 +1011,7 @@ void comm_can_start(int pin_tx, int pin_rx) {
 
 	if (!sem_init_done) {
 		ping_sem = xSemaphoreCreateBinary();
+		ping_mutex = xSemaphoreCreateMutex();
 		status_sem = xSemaphoreCreateBinary();
 		sem_init_done = true;
 	}
@@ -1018,6 +1059,30 @@ void comm_can_stop(void) {
 
 int comm_can_get_rx_recovery_cnt(void) {
 	return can_state.recovery_cnt;
+}
+
+/**
+ * Forward the frames that are received to VESC Tool, in addition to
+ * processing them here. Forwarding ends when this is not called again
+ * within FWD_TIMEOUT_MS, so that it does not go on when VESC Tool is gone.
+ *
+ * @param send
+ * The function to send the frames with as COMM_CAN_FWD_FRAME, 0 to end
+ * forwarding now.
+ */
+void comm_can_fwd_frames(void (*send)(unsigned char *data, unsigned int len)) {
+	// Not to a device on the bus, as that takes several frames for each one that is received
+	if (send == send_packet_wrapper) {
+		send = 0;
+	}
+#if defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32S31)
+	if (send == send_packet_wrapper_can2) {
+		send = 0;
+	}
+#endif
+
+	fwd_tick = xTaskGetTickCount();
+	fwd_send = send;
 }
 
 void comm_can_use_vesc_decoder(bool use_vesc_dec) {
@@ -1180,17 +1245,26 @@ bool comm_can_ping(uint8_t controller_id, HW_TYPE *hw_type) {
 		return false;
 	}
 
+	xSemaphoreTake(ping_mutex, portMAX_DELAY);
+
+	// Drop a pong that arrived after an earlier ping timed out.
+	xSemaphoreTake(ping_sem, 0);
+	ping_id = controller_id;
+
 	uint8_t buffer[1];
 	buffer[0] = backup.config.controller_id;
 	comm_can_transmit_eid(controller_id | ((uint32_t)CAN_PACKET_PING << 8), buffer, 1);
 
 	bool ret = xSemaphoreTake(ping_sem, 10 / portTICK_PERIOD_MS) == pdTRUE;
+	ping_id = -1;
 
 	if (ret) {
 		if (hw_type) {
 			*hw_type = ping_hw_last;
 		}
 	}
+
+	xSemaphoreGive(ping_mutex);
 
 	return ret;
 }

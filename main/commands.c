@@ -395,6 +395,23 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		}
 	} break;
 
+	// The mode is not stored. In bridge mode the received frames are also forwarded to
+	// the sender of this command, until another mode is set or it is not set again in time.
+	case COMM_SET_CAN_MODE: {
+		if (len < 3) {
+			break;
+		}
+
+		bool ack = data[1];
+		comm_can_fwd_frames(data[2] == CAN_MODE_COMM_BRIDGE ? reply_func : 0);
+
+		if (ack) {
+			uint8_t send_buffer[1];
+			send_buffer[0] = packet_id;
+			reply_func(send_buffer, 1);
+		}
+	} break;
+
 	case COMM_GET_CUSTOM_CONFIG:
 	case COMM_GET_CUSTOM_CONFIG_DEFAULT: {
 		main_config_t *conf = calloc(1, sizeof(main_config_t));

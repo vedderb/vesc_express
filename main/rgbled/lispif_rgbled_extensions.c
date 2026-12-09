@@ -130,7 +130,7 @@ static rmt_transmit_config_t tx_config = {
 		.loop_count = 0, // no transfer loop
 };
 
-static size_t rmt_encode_led_strip(
+static size_t RMT_ENCODER_FUNC_ATTR rmt_encode_led_strip(
 		rmt_encoder_t *encoder, rmt_channel_handle_t channel,
 		const void *primary_data, size_t data_size, rmt_encode_state_t *ret_state) {
 	rmt_led_strip_encoder_t *led_encoder = __containerof(encoder, rmt_led_strip_encoder_t, base);
@@ -176,7 +176,7 @@ static esp_err_t rmt_del_led_strip_encoder(rmt_encoder_t *encoder) {
 	return ESP_OK;
 }
 
-static esp_err_t rmt_led_strip_encoder_reset(rmt_encoder_t *encoder) {
+static esp_err_t RMT_ENCODER_FUNC_ATTR rmt_led_strip_encoder_reset(rmt_encoder_t *encoder) {
 	rmt_led_strip_encoder_t *led_encoder = __containerof(encoder, rmt_led_strip_encoder_t, base);
 	rmt_encoder_reset(led_encoder->bytes_encoder);
 	rmt_encoder_reset(led_encoder->copy_encoder);

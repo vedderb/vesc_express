@@ -39,6 +39,7 @@
 #include "driver/usb_serial_jtag.h"
 
 static PACKET_STATE_t packet_state;
+static SemaphoreHandle_t send_mutex;
 
 static void rx_task(void *arg) {
 	for (;;) {
@@ -84,11 +85,15 @@ void comm_usb_init(void) {
 	usb_serial_jtag_driver_install(&usb_serial_jtag_config);
 
 	packet_init(send_packet_raw, process_packet, &packet_state);
+	send_mutex = xSemaphoreCreateMutex();
 
 	xTaskCreatePinnedToCore(rx_task, "usb_rx", 3072, NULL, 8, NULL, tskNO_AFFINITY);
 }
 
+// Packets are sent from several tasks and share the buffer of the packet state
 void comm_usb_send_packet(unsigned char *data, unsigned int len) {
+	xSemaphoreTake(send_mutex, portMAX_DELAY);
 	packet_send_packet(data, len, &packet_state);
+	xSemaphoreGive(send_mutex);
 }
 #endif
