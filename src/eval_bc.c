@@ -429,7 +429,13 @@ static void exit_apply(eval_context_t *ctx, lbm_uint base, lbm_uint argc,
   BC_OP(LBM_BC_JNGT_LL) \
   BC_OP(LBM_BC_JNLE_LL) \
   BC_OP(LBM_BC_JNGE_LL) \
-  BC_OP(LBM_BC_JNEQ_LL)
+  BC_OP(LBM_BC_JNEQ_LL) \
+  BC_OP(LBM_BC_SHL) \
+  BC_OP(LBM_BC_SHR) \
+  BC_OP(LBM_BC_BAND) \
+  BC_OP(LBM_BC_BOR) \
+  BC_OP(LBM_BC_BXOR) \
+  BC_OP(LBM_BC_BNOT)
 
 static void bc_run(eval_context_t *ctx, lbm_uint fp0, lbm_uint hdr0, lbm_uint pc0) {
   // The hot state is kept as pointers so that it fits in registers:
@@ -659,6 +665,23 @@ static void bc_run(eval_context_t *ctx, lbm_uint fp0, lbm_uint hdr0, lbm_uint pc
       RELOAD_FRAME(); // the fundamental may have mutated the chunk (setcar, ...)
       PUSH(res);
     } NEXT;
+      /* Call extension F on the ARGC operands at the top of the stack,
+         as the evaluator applies an extension. */
+#define CALL_EXTENSION(F, SYM, ARGC)                                    \
+      {                                                                 \
+        SYNC();                                                         \
+        lbm_value res = call_with_gc(F, sp - (ARGC), (ARGC), (SYM));    \
+        sp -= (ARGC);                                                   \
+        if (lbm_eval_handle_blocking_extension()) {                     \
+          /* Context is blocked. On wake-up ctx->r is the result. */    \
+          EXIT(PC(), LBM_BC_RESUME);                                    \
+          SYNC();                                                       \
+          return;                                                       \
+        }                                                               \
+        bc_mut_epoch ++;                                                \
+        RELOAD_FRAME();                                                 \
+        PUSH(res);                                                      \
+      } NEXT;
     CASE(LBM_BC_CALL_EXT) {
       lbm_uint ci = RD_U8();
       lbm_value sym = CONST(ci);
@@ -669,19 +692,8 @@ static void bc_run(eval_context_t *ctx, lbm_uint fp0, lbm_uint hdr0, lbm_uint pc
           SYMBOL_IX(s) >= lbm_get_max_extensions()) MALFORMED();
       extension_fptr f = extension_table[SYMBOL_IX(s)].fptr;
       if (!f) MALFORMED();
-      SYNC();
-      lbm_value res = call_with_gc(f, sp - argc, argc, sym);
-      sp -= argc;
-      if (lbm_eval_handle_blocking_extension()) {
-        // Context is blocked. On wake-up ctx->r is the result.
-        EXIT(PC(), LBM_BC_RESUME);
-        SYNC();
-        return;
-      }
-      bc_mut_epoch ++;
-      RELOAD_FRAME();
-      PUSH(res);
-    } NEXT;
+      CALL_EXTENSION(f, sym, argc)
+    }
     CASE(LBM_BC_CALL_APPFUN) {
       lbm_uint ci = RD_U8();
       lbm_value sym = CONST(ci);
@@ -723,6 +735,14 @@ static void bc_run(eval_context_t *ctx, lbm_uint fp0, lbm_uint hdr0, lbm_uint pc
         } else if (!lbm_is_symbol(sym)) {
           MALFORMED();
         } else if (lbm_dec_sym(sym) < RUNTIME_SYMBOLS_START) {
+          lbm_uint s = lbm_dec_sym(sym);
+          // A front end that cannot tell extensions from globals compiles
+          // their calls as CALL_GLOBAL. Calling them here, as CALL_EXT
+          // does, saves leaving the VM to apply them in the evaluator.
+          if (op == LBM_BC_CALL_GLOBAL && SYMBOL_KIND(s) == SYMBOL_KIND_EXTENSION &&
+              SYMBOL_IX(s) < lbm_get_max_extensions() && extension_table[SYMBOL_IX(s)].fptr) {
+            CALL_EXTENSION(extension_table[SYMBOL_IX(s)].fptr, sym, argc)
+          }
           fun = sym; // built-in function symbol: apply generically
         } else if (!lbm_global_env_lookup(&fun, sym)) {
           // Miss: evaluate the symbol in the evaluator (dynamic
@@ -927,6 +947,23 @@ static void bc_run(eval_context_t *ctx, lbm_uint fp0, lbm_uint hdr0, lbm_uint pc
       } NEXT;
     CASE(LBM_BC_DIV) DIVMOD_FAST(/, SYM_DIV)
     CASE(LBM_BC_MOD) DIVMOD_FAST(%, SYM_MOD)
+      /* Bitwise: the i fast paths are the LBM_TYPE_I cases of the
+         fundamentals, where the shift count is read as a u32. */
+    CASE(LBM_BC_SHL) BINOP_FAST(lbm_enc_i(x << (uint32_t)y), SYM_SHL)
+    CASE(LBM_BC_SHR) BINOP_FAST(lbm_enc_i(x >> (uint32_t)y), SYM_SHR)
+    CASE(LBM_BC_BAND) BINOP_FAST(lbm_enc_i(x & y), SYM_BITWISE_AND)
+    CASE(LBM_BC_BOR) BINOP_FAST(lbm_enc_i(x | y), SYM_BITWISE_OR)
+    CASE(LBM_BC_BXOR) BINOP_FAST(lbm_enc_i(x ^ y), SYM_BITWISE_XOR)
+    CASE(LBM_BC_BNOT) {
+      NEED_OPS(1);
+      lbm_value v = sp[-1];
+      if (lbm_type_of(v) == LBM_TYPE_I) {
+        sp[-1] = lbm_enc_i(~lbm_dec_i(v));
+      } else {
+        SYNC();
+        sp[-1] = call_fundamental_ix(SYMBOL_IX(SYM_BITWISE_NOT), sp - 1, 1);
+      }
+    } NEXT;
     CASE(LBM_BC_NOT) {
       NEED_OPS(1);
       sp[-1] = BOOL(lbm_is_symbol_nil(sp[-1]));
