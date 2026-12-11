@@ -346,12 +346,12 @@ static void reset_display(void) {
 	sync_renderer();
 	wait_transfer();
 	gpio_set_level(DISP_RESET, 0);
-	vTaskDelay(pdMS_TO_TICKS(100));
+	vTaskDelay(pdMS_TO_TICKS(10));
 	gpio_set_level(DISP_RESET, 1);
-	vTaskDelay(pdMS_TO_TICKS(220));
+	vTaskDelay(pdMS_TO_TICKS(120));
 
 	ESP_ERROR_CHECK(command(0x11, NULL, 0) ? ESP_OK : ESP_FAIL);
-	vTaskDelay(pdMS_TO_TICKS(220));
+	vTaskDelay(pdMS_TO_TICKS(100));
 	
 	for (unsigned i = 0; i < sizeof(init_cmds) / sizeof(init_cmds[0]); i++) {
 		ESP_ERROR_CHECK(command(init_cmds[i][1], &init_cmds[i][2], init_cmds[i][0] - 1) ? ESP_OK : ESP_FAIL);
@@ -361,7 +361,6 @@ static void reset_display(void) {
 	ESP_ERROR_CHECK(command(0x3a, &format, 1) ? ESP_OK : ESP_FAIL);
 	ESP_ERROR_CHECK(set_orientation(orientation) ? ESP_OK : ESP_FAIL);
 	ESP_ERROR_CHECK(command(0x21, NULL, 0) ? ESP_OK : ESP_FAIL);
-	vTaskDelay(pdMS_TO_TICKS(120));
 
 	fill_framebuffer(0);
 	ESP_ERROR_CHECK(write_rows(0, display_height) ? ESP_OK : ESP_FAIL);
@@ -453,6 +452,10 @@ static void load_extensions(bool main_found) {
 	lbm_add_extension("disp-cmd", ext_command);
 	lbm_add_extension("btn-pull-en", ext_button_pulls);
 	lbm_add_extension("btn-read", ext_button_read);
+
+	if (lispif_get_restart_cnt() == 1) {
+		adc_init();
+	}
 }
 
 void hw_init(void) {

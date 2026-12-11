@@ -136,7 +136,9 @@ void app_main(void) {
 	backup.config.ble_mode_lbm = BLE_MODE_LBM_DISABLED;
 #endif
 
+#ifndef HW_ADC_INIT_AFTER_LBM
 	adc_init();
+#endif
 
 #ifdef HW_EARLY_LBM_INIT
 	HW_INIT_HOOK();
@@ -153,6 +155,10 @@ void app_main(void) {
 	#if SOC_USB_SERIAL_JTAG_SUPPORTED
 	comm_usb_init();
 	#endif
+
+#ifdef HW_ADC_INIT_AFTER_LBM
+	adc_init();
+#endif
 
 	vTaskDelay(1);
 
