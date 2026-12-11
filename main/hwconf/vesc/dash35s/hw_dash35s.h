@@ -27,6 +27,7 @@
 #define HW_TARGET                   "esp32s31_n16r16v"
 
 #define HW_EARLY_LBM_INIT
+#define HW_ADC_INIT_AFTER_LBM
 #define HW_INIT_HOOK()              hw_init()
 #define HW_USE_NAV
 
