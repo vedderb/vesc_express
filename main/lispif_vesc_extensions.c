@@ -4466,6 +4466,7 @@ static volatile bool fw_reply_rx = false;
 static volatile bool fw_reply_ok = false;
 static volatile fw_info_t fw_reply_fw_info = {0};
 static volatile lbm_cid fw_rx_cid = -1;
+static volatile int fw_sample_index = -1;
 
 static void fw_reply_func(unsigned char *data, unsigned int len) {
 	if (len < 2) {
@@ -4577,6 +4578,37 @@ static void fw_reply_func(unsigned char *data, unsigned int len) {
 				lbm_free(v.buf);
 				lbm_unblock_ctx_unboxed(fw_rx_cid, ENC_SYM_EERROR);
 			}
+		}
+	} break;
+
+	case COMM_SAMPLE_PRINT: {
+		// Index, 9 floats, status, phase and the index again as int32. Samples that a sampling run
+		// sends arrive here too, as replies go to where the last command was forwarded from.
+		int32_t ind = 0;
+		if (len < 44 || fw_rx_cid < 0 || buffer_get_int16(data, &ind) != fw_sample_index) {
+			return;
+		}
+
+		lbm_flat_value_t v;
+		if (!start_flatten_with_gc(&v, 11 * 6 + 5)) {
+			lbm_unblock_ctx_unboxed(fw_rx_cid, ENC_SYM_MERROR);
+			break;
+		}
+
+		for (int i = 0;i < 9;i++) {
+			f_cons(&v);
+			f_float(&v, buffer_get_float32_auto(data, &ind));
+		}
+		f_cons(&v);
+		f_i(&v, data[ind++]);
+		f_cons(&v);
+		f_i(&v, data[ind++]);
+		f_sym(&v, ENC_SYM_NIL);
+		lbm_finish_flatten(&v);
+
+		if (!lbm_unblock_ctx(fw_rx_cid, &v)) {
+			lbm_free(v.buf);
+			lbm_unblock_ctx_unboxed(fw_rx_cid, ENC_SYM_EERROR);
 		}
 	} break;
 
@@ -5145,6 +5177,81 @@ static lbm_value ext_bms_st(lbm_value *args, lbm_uint argn) {
 		lbm_block_ctx_from_extension_timeout(10.0);
 		return ENC_SYM_NIL;
 	}
+}
+
+// (debug-sample can-id index) -> (curr0 curr1 curr2 v1 v2 v3 vzero curr-fir f-sw status phase)
+static lbm_value ext_debug_sample(lbm_value *args, lbm_uint argn) {
+	LBM_CHECK_ARGN_NUMBER(2);
+
+	int can_id = lbm_dec_as_i32(args[0]);
+	if (can_id < 0 || can_id > 254) {
+		return ENC_SYM_TERROR;
+	}
+
+	uint8_t buf[8];
+	int32_t ind = 0;
+	buf[ind++] = COMM_FORWARD_CAN;
+	buf[ind++] = can_id;
+	buf[ind++] = COMM_SAMPLE_PRINT;
+	buf[ind++] = DEBUG_SAMPLING_SEND_SINGLE_SAMPLE;
+	fw_sample_index = lbm_dec_as_i32(args[1]);
+	buffer_append_uint16(buf, fw_sample_index, &ind);
+	// Decimation and raw are those of the sampling that took the samples
+	buf[ind++] = 0;
+	buf[ind++] = 0;
+
+	fw_reply_rx = false;
+	fw_rx_cid = -1;
+	fw_send_func_old = commands_get_send_func();
+	commands_process_packet(buf, ind, fw_reply_func);
+	fw_rx_cid = lbm_get_current_cid();
+
+	if (!fw_reply_rx) {
+		lbm_block_ctx_from_extension_timeout(1.0);
+	}
+
+	return ENC_SYM_NIL;
+}
+
+static void debug_sample_discard(unsigned char *data, unsigned int len) {
+	(void)data; (void)len;
+}
+
+// (debug-sample-start can-id mode len optDecimation optRaw) -> t
+static lbm_value ext_debug_sample_start(lbm_value *args, lbm_uint argn) {
+	if (argn < 3 || argn > 5 || !lbm_is_number(args[0]) || !lbm_is_number(args[1]) ||
+			!lbm_is_number(args[2]) || (argn > 3 && !lbm_is_number(args[3]))) {
+		return ENC_SYM_TERROR;
+	}
+
+	int can_id = lbm_dec_as_i32(args[0]);
+	if (can_id < 0 || can_id > 254) {
+		return ENC_SYM_TERROR;
+	}
+
+	// The modes after these are for reading samples, which debug-sample does
+	int mode = lbm_dec_as_i32(args[1]);
+	if (mode < DEBUG_SAMPLING_OFF || mode > DEBUG_SAMPLING_TRIGGER_FAULT_NOSEND) {
+		return ENC_SYM_TERROR;
+	}
+
+	uint8_t buf[8];
+	int32_t ind = 0;
+	buf[ind++] = COMM_FORWARD_CAN;
+	buf[ind++] = can_id;
+	buf[ind++] = COMM_SAMPLE_PRINT;
+	buf[ind++] = mode;
+	buffer_append_uint16(buf, lbm_dec_as_u32(args[2]), &ind);
+	buf[ind++] = argn > 3 ? lbm_dec_as_u32(args[3]) : 1;
+	buf[ind++] = argn > 4 && !lbm_is_symbol_nil(args[4]);
+
+	// The samples are read one at a time with debug-sample, so the ones the ESC sends in the modes that
+	// send them are dropped
+	send_func_t send_func_old = commands_get_send_func();
+	commands_process_packet(buf, ind, debug_sample_discard);
+	commands_set_send_func(send_func_old);
+
+	return ENC_SYM_TRUE;
 }
 
 // AS504x encoder
@@ -6572,7 +6679,7 @@ lbm_value ext_image_save(lbm_value *args, lbm_uint argn) {
 	if (lbm_get_symbol_by_name("main", &main_sym)) {
 		lbm_value binding;
 		if (lbm_global_env_lookup(&binding, lbm_enc_sym(main_sym))) {
-			if (lbm_is_cons(binding) && lbm_car(binding) == ENC_SYM_CLOSURE) {
+			if (lbm_is_cons(binding) && (lbm_car(binding) == ENC_SYM_CLOSURE || lbm_car(binding) == ENC_SYM_BYTECODE)) {
 				goto image_has_main;
 			}
 		}
@@ -7004,6 +7111,8 @@ void lispif_load_vesc_extensions(bool main_found) {
 		lbm_add_extension("bms-force-balance", ext_bms_force_balance);
 		lbm_add_extension("bms-zero-offset", ext_bms_zero_offset);
 		lbm_add_extension("bms-st", ext_bms_st);
+		lbm_add_extension("debug-sample", ext_debug_sample);
+		lbm_add_extension("debug-sample-start", ext_debug_sample_start);
 		lbm_add_extension("get-adc", ext_get_adc);
 		lbm_add_extension("systime", ext_systime);
 		lbm_add_extension("secs-since", ext_secs_since);

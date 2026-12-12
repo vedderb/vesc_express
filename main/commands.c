@@ -57,6 +57,7 @@
 #include "log.h"
 #include "nmea.h"
 #include "lispif.h"
+#include "lbm_bc_format.h"
 #include "flash_helper.h"
 #include "bms.h"
 #include "imu.h"
@@ -289,6 +290,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		}
 
 		buffer_append_uint32(send_buffer, main_calc_hw_crc(), &ind);
+		send_buffer[ind++] = LBM_BC_FORMAT_VERSION;
 
 		reply_func(send_buffer, ind);
 	} break;
