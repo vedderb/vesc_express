@@ -42,6 +42,8 @@
 #include "lispif.h"
 #include "lispif_rgbled_extensions.h"
 #include "lispbm.h"
+#include "lbm_bc_format.h"
+#include "extensions/lbm_dyn_lib.h"
 #include "utils.h"
 #include "c_libs/vesc_c_if.h"
 #include "freertos/task.h"
@@ -707,6 +709,14 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 		cif.cif.rgbled_init   = rgbled_init;
 		cif.cif.rgbled_deinit = rgbled_deinit;
 		cif.cif.rgbled_update = rgbled_update;
+
+#ifdef LBM_USE_BYTECODE
+		cif.cif.lbm_bc_format = LBM_BC_FORMAT_VERSION;
+#endif
+		cif.cif.lbm_global_env_lookup = lbm_global_env_lookup;
+		cif.cif.lbm_create_lisp_array = lbm_heap_allocate_lisp_array;
+		cif.cif.lbm_get_name_by_symbol = lbm_get_name_by_symbol;
+		cif.cif.lbm_dyn_lib_find = lbm_dyn_lib_find;
 
 		lib_init_done = true;
 	}
