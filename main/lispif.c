@@ -936,7 +936,7 @@ bool lispif_restart(bool print, bool load_code) {
 			lbm_add_eval_symbols();
 			lbm_eval_init_events(30);
 
-			xTaskCreatePinnedToCore(eval_thread, "lbm_eval", 3072, NULL, 6, NULL, tskNO_AFFINITY);
+			xTaskCreatePinnedToCore(eval_thread, "lbm_eval", 3584, NULL, 6, NULL, tskNO_AFFINITY);
 			lisp_thd_running = true;
 
 			lbm_pause_eval();
