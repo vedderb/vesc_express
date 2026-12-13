@@ -40,12 +40,14 @@
 #include "esp_vfs_fat_nand.h"
 
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <dirent.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <fcntl.h>
+#include <sys/lock.h>
 
 typedef struct {
 	char key[25];
@@ -423,6 +425,103 @@ static void log_task(void *arg) {
 	}
 }
 
+// Summaries for file listings, keyed by path and size, which changes as a
+// recording grows. Most slots stay pinned so that listing a large directory
+// does not evict everything, and a few rotate.
+#define INFO_SLOTS		64
+#define INFO_RECENT		4
+// A clean file ends with its summary. Otherwise only a checkpoint near the
+// end is used, which bounds the time a listing spends on each file.
+#define INFO_TAIL		(16 * 1024)
+
+typedef struct {
+	uint32_t size;
+	uint8_t info[VESCLOG_INFO_SIZE];
+	char path[];
+} log_info_t;
+
+static log_info_t *m_info[INFO_SLOTS];
+static unsigned int m_info_recent;
+static _lock_t m_info_lock;
+
+static bool read_at(int fd, uint32_t offset, uint8_t *buf, unsigned int len) {
+	return lseek(fd, offset, SEEK_SET) == (off_t)offset && read(fd, buf, len) == (ssize_t)len;
+}
+
+static bool read_info(const char *path, uint32_t size, uint8_t *info) {
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		return false;
+	}
+
+	// The fixed part of the header has its size at byte 6 and the start time at 16.
+	bool ok = false;
+	uint8_t h[24];
+	unsigned int head = read_at(fd, 0, h, sizeof(h)) && !memcmp(h, "VLOG\1", 5) ? h[6] | h[7] << 8 : 0;
+	if (head > sizeof(h) && head <= size) {
+		unsigned int tail = size - head < INFO_TAIL ? size - head : INFO_TAIL;
+		uint8_t *buf = malloc(tail);
+		vesclog_scan_t scan;
+		if (buf && read_at(fd, size - tail, buf, tail) && vesclog_scan(buf, tail, &scan) && scan.has_summary) {
+			vesclog_info(info, h[16] | h[17] << 8 | h[18] << 16 | (uint32_t)h[19] << 24, &scan);
+			ok = true;
+		}
+		free(buf);
+	}
+	close(fd);
+	return ok;
+}
+
+// Returns the length of the listing record of a .vesclog file, or 0.
+uint8_t log_file_info(const char *path, uint32_t size, uint8_t *info) {
+	const char *ext = strrchr(path, '.');
+	if (!ext || strcasecmp(ext, ".vesclog")) {
+		return 0;
+	}
+
+	// Scanning under the lock makes clear_info wait for a scan in progress.
+	_lock_acquire(&m_info_lock);
+	int slot = -1;
+	for (int i = 0;i < INFO_SLOTS;i++) {
+		if (!m_info[i]) {
+			slot = i;
+		} else if (!strcmp(m_info[i]->path, path)) {
+			slot = i;
+			break;
+		}
+	}
+	uint8_t len = 0;
+	if (slot >= 0 && m_info[slot] && m_info[slot]->size == size) {
+		memcpy(info, m_info[slot]->info, VESCLOG_INFO_SIZE);
+		len = VESCLOG_INFO_SIZE;
+	} else if (read_info(path, size, info)) {
+		// Only summaries are kept, so that a failed open or allocation is retried.
+		log_info_t *item = malloc(sizeof(*item) + strlen(path) + 1);
+		if (item) {
+			strcpy(item->path, path);
+			item->size = size;
+			memcpy(item->info, info, VESCLOG_INFO_SIZE);
+			if (slot < 0) {
+				slot = m_info_recent++ % INFO_RECENT;
+			}
+			free(m_info[slot]);
+			m_info[slot] = item;
+		}
+		len = VESCLOG_INFO_SIZE;
+	}
+	_lock_release(&m_info_lock);
+	return len;
+}
+
+static void clear_info(void) {
+	_lock_acquire(&m_info_lock);
+	for (int i = 0;i < INFO_SLOTS;i++) {
+		free(m_info[i]);
+		m_info[i] = NULL;
+	}
+	_lock_release(&m_info_lock);
+}
+
 esp_err_t log_mount_card(int pin_mosi, int pin_miso, int pin_sck, int pin_cs, int freq) {
 	esp_err_t ret;
 
@@ -510,6 +609,7 @@ void log_unmount_card(void) {
 	if (m_card) {
 		esp_vfs_fat_sdcard_unmount("/sdcard", m_card);
 		m_card = 0;
+		clear_info();
 	}
 
 #ifdef HW_SDMMC_LDO_CHANNEL
@@ -577,6 +677,7 @@ void log_unmount_nand_flash (void) {
 		esp_vfs_fat_nand_unmount("/nandflash", nand_flash_device_handle);
 		spi_nand_flash_deinit_device(nand_flash_device_handle);
 		nand_flash_device_handle = 0;
+		clear_info();
 	}
 }
 
@@ -585,6 +686,7 @@ void log_unmount_storage(void) {
 	if (m_storage_mounted) {
 		esp_vfs_spiffs_unregister("storage");
 		m_storage_mounted = false;
+		clear_info();
 	}
 }
 

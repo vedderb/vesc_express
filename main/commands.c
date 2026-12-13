@@ -520,12 +520,14 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		ind += path_len + 1;
 		char *from = (char*)data + ind;
 		ind += strlen(from);
+		// Newer clients append a flags byte. Bit 0 requests log summaries.
+		bool summaries = len > (unsigned int)ind + 1 && (data[ind + 1] & 1);
 
 		uint8_t *send_buffer_global = mempools_get_packet_buffer();
 
 		ind = 0;
 		send_buffer_global[ind++] = packet_id;
-		send_buffer_global[ind++] = 0; // Has more
+		send_buffer_global[ind++] = summaries ? 0x80 : 0; // Has more, bit 7: entries have summaries
 
 		DIR *d;
 		struct dirent *dir;
@@ -577,8 +579,16 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 						strcpy((char*)send_buffer_global + ind, dir->d_name);
 						ind += len_f + 1;
+
+						// The limit of 400 above leaves room for the summary.
+						if (summaries) {
+							uint8_t len_info = dir->d_type == DT_DIR ? 0 :
+									log_file_info(path_file, size, send_buffer_global + ind + 1);
+							send_buffer_global[ind++] = len_info;
+							ind += len_info;
+						}
 					} else {
-						send_buffer_global[1] = 1; // There are more files to list
+						send_buffer_global[1] |= 1; // There are more files to list
 						break;
 					}
 				}
@@ -592,12 +602,13 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 	case COMM_FILE_READ: {
 		static FILE *f_last = 0;
+		static char *f_last_path = 0;
 		static int32_t f_last_offset = 0;
 		static int32_t f_last_size = 0;
 		uint8_t *wifi_buffer = 0;
 
 		uint8_t *send_buffer = 0;
-		size_t send_size = 400;
+		size_t send_size = PACKET_MAX_PL_LEN - 9;
 
 		void(*reply_func_raw)(unsigned char *data, unsigned int len) = 0;
 		if (reply_func == comm_wifi_send_packet_local) {
@@ -634,12 +645,14 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		send_buffer[ind++] = packet_id;
 		buffer_append_int32(send_buffer, offset, &ind);
 
-		if (!f_last || f_last_offset != offset) {
+		if (!f_last || f_last_offset != offset || strcmp(f_last_path, path_full) != 0) {
 			if (f_last) {
 				fclose(f_last);
 			}
 
-			f_last = fopen(path_full, "r");
+			free(f_last_path);
+			f_last_path = strdup(path_full);
+			f_last = f_last_path ? fopen(path_full, "r") : 0;
 			if (f_last) {
 				fseek(f_last, 0, SEEK_END);
 				f_last_size = ftell(f_last);
