@@ -1,3 +1,9 @@
+set(VESCLOG_SRCS
+"vesclog/vesclog_common.c"
+"vesclog/vesclog_enc.c"
+"vesclog/vesclog_scan.c"
+)
+
 set(COMPONENT_SRCS
 "main.c"
 "buffer.c"
@@ -13,6 +19,7 @@ set(COMPONENT_SRCS
 "terminal.c"
 "mempools.c"
 "log.c"
+${VESCLOG_SRCS}
 "adc.c"
 "ublox.c"
 "nmea.c"
@@ -158,6 +165,9 @@ set(COMPONENT_ADD_INCLUDEDIRS
 idf_component_register(SRCS ${COMPONENT_SRCS}
     INCLUDE_DIRS ${COMPONENT_ADD_INCLUDEDIRS}
 )
+
+set_source_files_properties(${VESCLOG_SRCS}
+    PROPERTIES COMPILE_OPTIONS "-Os")
 
 if(CONFIG_BT_NIMBLE_ENABLED)
     idf_component_get_property(bt_dir bt COMPONENT_DIR)
