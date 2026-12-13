@@ -20,6 +20,7 @@
 #include "log.h"
 #include "conf_general.h"
 #include "nmea.h"
+#include "vesclog/vesclog.h"
 
 #include "esp_vfs_fat.h"
 #ifdef HW_INTERNAL_FS
@@ -44,6 +45,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <fcntl.h>
 
 typedef struct {
 	char key[25];
@@ -57,6 +59,7 @@ typedef struct {
 } log_header;
 
 #define LOG_MAX_FIELDS		120
+#define LOG_PATTERNS		64
 
 char *file_basepath = "/sdcard/";
 
@@ -74,240 +77,349 @@ static bool m_storage_mounted = false;
 
 static volatile log_header m_headers[LOG_MAX_FIELDS];
 
-static log_header m_header_ts;
-static log_header m_header_ts_gnss;
-static log_header m_header_lat;
-static log_header m_header_lon;
-static log_header m_header_alt;
-static log_header m_header_hacc;
-static log_header m_header_hvel;
+// Columns appended after the fields, in this order
+static const vesclog_column_t m_appended[] = {
+	{"t_day", "Time", "s", .precision = 3, .is_timestamp = true},
+	{"t_day_pos", "Time GNSS", "s", .precision = 3, .is_timestamp = true},
+	{"gnss_lat", "Latitude", "deg", .precision = 8},
+	{"gnss_lon", "Longitude", "deg", .precision = 8},
+	{"gnss_alt", "Altitude", "m", .precision = 2},
+	{"gnss_h_acc", "H. Accuracy GNSS", "m", .precision = 2},
+	{"gnss_h_vel", "H. Speed GNSS", "km/h", .precision = 2},
+};
 
 static volatile int m_field_num = 0;
 static volatile float m_rate_hz = 10.0;
 static volatile bool m_append_time = false;
 static volatile bool m_append_gnss = false;
 static volatile bool m_append_gnss_time = false;
+static volatile bool m_binary = false;
+// Counts COMM_LOG_START, so that a stop and start between two rows still
+// begins a new file.
+static volatile unsigned int m_starts = 0;
 
-static void print_header(log_header *h, FILE *file) {
-	fprintf(file, "%s:%s:%s:%d:%d:%d",
-			h->key, h->name, h->unit,
-			h->precision, h->is_relative, h->is_timestamp);
+// The open log, its configuration and the start it belongs to
+static int m_fd = -1;
+static FILE *m_csv;
+static vesclog_encoder_t *m_enc;
+static int64_t *m_values;
+static uint8_t *m_present;
+static int8_t m_precision[LOG_MAX_FIELDS + 7];
+static unsigned int m_fields;
+static bool m_time, m_gnss_time, m_gnss;
+static unsigned int m_file_starts;
+static unsigned int m_csv_cell;
+
+// UTC seconds, or 0 for an implausible date
+static uint32_t unix_time(const nmea_rmc_info_t *t) {
+	if (t->yy < 1970 || t->yy > 2105 || t->mo < 1 || t->mo > 12 || t->dd < 1 || t->dd > 31 ||
+			t->hh < 0 || t->hh > 23 || t->mm < 0 || t->mm > 59 || t->ss < 0 || t->ss > 60) {
+		return 0;
+	}
+
+	// Days from the civil date
+	int y = t->yy - (t->mo <= 2);
+	int doy = (153 * (t->mo + (t->mo > 2 ? -3 : 9)) + 2) / 5 + t->dd - 1;
+	int doe = (y % 400) * 365 + (y % 400) / 4 - (y % 400) / 100 + doy;
+	return ((y / 400) * 146097 + doe - 719468) * 86400u + (t->hh * 60 + t->mm) * 60 + t->ss;
 }
 
-static void log_task(void *arg) {
-	FILE *f_log = 0;
-	int gga_cnt_last = 0;
-	int rmc_cnt_last = 0;
-	int64_t ms_last = utils_ms_tot();
-	TickType_t tick_last_fsync = xTaskGetTickCount();
+static bool write_fd(void *ctx, const uint8_t *data, size_t len) {
+	return write(m_fd, data, len) == (ssize_t)len;
+}
 
-	for (;;) {
-		if (!m_card) {
-			vTaskDelay(10);
-			continue;
+static void close_log(void) {
+	if (m_enc) {
+		vesclog_end(m_enc);
+	}
+	if (m_csv) {
+		fclose(m_csv);
+	} else if (m_fd >= 0) {
+		close(m_fd);
+	}
+	free(m_values);
+	m_values = NULL;
+	m_enc = NULL;
+	m_csv = NULL;
+	m_fd = -1;
+}
+
+// Opens a new log, in the binary format when it was requested and its encoder
+// fits in memory, and as CSV otherwise. False if it could not be created or
+// its binary header could not be written.
+static bool open_log(const nmea_rmc_info_t *t, bool date_valid, float rate) {
+	char path[200];
+
+	// Note: This directory is created when COMM_LOG_START is
+	//   received.
+	sprintf(path, "%slog_can/", file_basepath);
+	DIR *dir = opendir(path);
+	if (!dir) {
+		return false;
+	}
+
+	int highest_index = -1;
+	struct dirent *entry;
+	while ((entry = readdir(dir)) != NULL) {
+		// Log name example: "log_001_2025-04-07_17-37-00.csv"
+		if (entry->d_type == DT_REG
+			&& strncmp(entry->d_name, "log_", 4) == 0) {
+			const char *index_start =
+				&entry->d_name[strlen("log_")];
+
+			char *digits_end;
+
+			int index = (int)strtol(index_start, &digits_end, 10);
+			if (digits_end != index_start
+				&& index > highest_index) {
+				highest_index = index;
+			}
 		}
+	}
+	closedir(dir);
 
-		nmea_state_t *s = nmea_get_state();
+	unsigned int starts = m_starts;
+	int fields = m_field_num;
+	if (fields <= 0) {
+		return false;
+	}
+	m_fields = fields > LOG_MAX_FIELDS ? LOG_MAX_FIELDS : fields;
+	m_time = m_append_time;
+	m_gnss_time = m_append_gnss_time;
+	m_gnss = m_append_gnss;
+	bool binary = m_binary;
+#if CONFIG_FATFS_LFN_NONE
+	// Short FAT names cannot hold the .vesclog extension.
+	binary = false;
+#endif
 
+	unsigned int nc = m_fields + m_time + m_gnss_time + 5 * m_gnss;
+	vesclog_column_t *cols = malloc(nc * sizeof(vesclog_column_t));
+	if (!cols) {
+		return false;
+	}
+
+	unsigned int c = 0;
+	for (;c < m_fields;c++) {
+		log_header *h = (log_header*)&m_headers[c];
+		m_precision[c] = h->precision;
+		cols[c] = (vesclog_column_t){h->key, h->name, h->unit,
+				vesclog_precision(h->precision), 0, h->is_relative, h->is_timestamp};
+	}
+	const bool appended[] = {m_time, m_gnss_time, m_gnss, m_gnss, m_gnss, m_gnss, m_gnss};
+	for (unsigned int i = 0;i < sizeof(appended);i++) {
+		if (appended[i]) {
+			m_precision[c] = m_appended[i].precision;
+			cols[c++] = m_appended[i];
+		}
+	}
+
+	size_t enc_size = vesclog_encoder_size(nc, LOG_PATTERNS);
+	size_t block_size = (vesclog_block_min(nc) + 511) & ~(size_t)511;
+	if (block_size < 1024) {
+		block_size = 1024;
+	}
+	m_values = binary ? malloc(nc * sizeof(int64_t) + enc_size + block_size + VESCLOG_BITMAP_BYTES(nc)) : NULL;
+	const char *ext = m_values ? ".vesclog" : ".csv";
+
+	if (date_valid) {
+		sprintf(
+			path,
+			"%slog_can/log_%03d_%02d-%02d-%02d_%02d-%02d-%02d%s",
+			file_basepath, highest_index + 1, t->yy, t->mo,
+			t->dd, t->hh, t->mm, t->ss, ext
+		);
+	} else {
+		sprintf(
+			path, "%slog_can/log_%03d%s", file_basepath,
+			highest_index + 1, ext
+		);
+	}
+
+	if (m_values) {
+		m_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	} else {
+		m_csv = fopen(path, "w");
+		m_fd = m_csv ? fileno(m_csv) : -1;
+	}
+
+	bool ok = m_fd >= 0;
+	if (ok) {
+		m_file_starts = starts;
+	}
+	if (ok && m_values) {
+		uint8_t *storage = (uint8_t*)(m_values + nc);
+		m_present = storage + enc_size + block_size;
+		memset(m_present, 0, VESCLOG_BITMAP_BYTES(nc));
+		vesclog_header_t h = {
+			.ncols = nc, .pat_max = LOG_PATTERNS, .rate_mhz = (uint32_t)(rate * 1000.0 + 0.5),
+			.start_unix_s = unix_time(t), .start_ms_today = utils_ms_today()
+		};
+		vesclog_assign_roles(cols, nc);
+		// The field strings are short enough for the header to fit in the
+		// encoder and block memory, which vesclog_begin initializes after the
+		// header is written.
+		size_t len = vesclog_header(storage, &h, cols);
+		ok = len && write_fd(NULL, storage, len);
+		m_enc = ok ? vesclog_begin(storage, enc_size, storage + enc_size, block_size, &h, cols, write_fd, NULL) : NULL;
+		ok = m_enc != NULL;
+	} else if (ok) {
+		for (c = 0;c < nc;c++) {
+			// CSV logs declare 7 decimals for the coordinates they print with 8.
+			int precision = c >= m_fields && m_precision[c] == 8 ? 7 : m_precision[c];
+			fprintf(m_csv, "%s%s:%s:%s:%d:%d:%d", c ? ";" : "", cols[c].key, cols[c].name,
+					cols[c].unit, precision, cols[c].is_relative, cols[c].is_timestamp);
+		}
+		fputc('\n', m_csv);
+	}
+	free(cols);
+	return ok;
+}
+
+// CSV: the empty cells before cell c, except for the separator that comes
+// with its value
+static void csv_skip(unsigned int c) {
+	for (;m_csv_cell + 1 < c;m_csv_cell++) {
+		fputc(';', m_csv);
+	}
+}
+
+static void put(unsigned int c, double value) {
+	if (m_enc) {
+		if (vesclog_scale(value, m_precision[c], &m_values[c])) {
+			m_present[c / 8] |= 1 << (c % 8);
+		}
+	} else {
+		csv_skip(c);
+		fprintf(m_csv, c ? ";%.*f" : "%.*f", m_precision[c], value);
+		m_csv_cell = c;
+	}
+}
+
+// Times are whole milliseconds, which CSV prints rounded to float.
+static void put_time(unsigned int c, int32_t ms) {
+	if (m_enc) {
+		m_values[c] = ms;
+		m_present[c / 8] |= 1 << (c % 8);
+	} else {
+		put(c, (float)ms / 1000.0);
+	}
+}
+
+static bool write_row(bool gga_updated, bool rmc_updated, uint32_t t_ms) {
+	nmea_state_t *s = nmea_get_state();
+	unsigned int c = 0;
+	for (;c < m_fields;c++) {
+		log_header *h = (log_header*)&m_headers[c];
+		if (h->updated) {
+			put(c, h->value);
+			h->updated = false;
+		}
+	}
+	if (m_time) {
+		put_time(c++, utils_ms_today());
+	}
+	if (m_gnss_time) {
+		if (gga_updated) {
+			put_time(c, s->gga.ms_today);
+		}
+		c++;
+	}
+	if (m_gnss) {
+		if (gga_updated) {
+			put(c, s->gga.lat);
+			put(c + 1, s->gga.lon);
+			put(c + 2, s->gga.height);
+			put(c + 3, s->gga.h_dop * 4.0);
+		}
+		if (rmc_updated) {
+			put(c + 4, s->rmc.speed * 3.6);
+		}
+		c += 5;
+	}
+
+	if (m_csv) {
+		csv_skip(c);
+		m_csv_cell = 0;
+		fputc('\n', m_csv);
+		return true;
+	}
+	bool ok = vesclog_row(m_enc, m_values, m_present, t_ms);
+	memset(m_present, 0, VESCLOG_BITMAP_BYTES(c));
+	return ok;
+}
+
+static TickType_t log_step(void) {
+	static int gga_cnt_last = 0;
+	static int rmc_cnt_last = 0;
+	static TickType_t tick_start, tick_last_fsync;
+
+	if (m_fd >= 0 && (m_field_num <= 0 || m_file_starts != m_starts)) {
+		close_log();
+	}
+
+	// A .vesclog that fails to write is closed, and recording waits for the
+	// next start rather than creating a new file every period.
+	if (!m_card || m_field_num <= 0 || (m_fd < 0 && m_file_starts == m_starts)) {
+		return 10;
+	}
+
+	nmea_state_t *s = nmea_get_state();
+
+	bool gga_updated = false;
+	if (s->gga_cnt != gga_cnt_last) {
+		gga_updated = true;
+		gga_cnt_last = s->gga_cnt;
+	}
+
+	bool rmc_updated = false;
+	if (s->rmc_cnt != rmc_cnt_last) {
+		rmc_updated = true;
+		rmc_cnt_last = s->rmc_cnt;
+	}
+
+	float rate = m_rate_hz >= 0.1 ? m_rate_hz : 10.0;
+	bool ok = m_fd >= 0;
+	if (!ok) {
+		nmea_rmc_info_t t = s->rmc;
 		bool date_valid = true;
-		if (s->rmc.yy < 0 || s->rmc.mo < 0 || s->rmc.dd < 0 ||
-				s->rmc.hh < 0 || s->rmc.mm < 0 || s->rmc.ss < 0) {
+		if (t.yy < 0 || t.mo < 0 || t.dd < 0 ||
+				t.hh < 0 || t.mm < 0 || t.ss < 0) {
 			date_valid = false;
 		}
 
-		bool gga_updated = false;
-		if (s->gga_cnt != gga_cnt_last) {
-			gga_updated = true;
-			gga_cnt_last = s->gga_cnt;
+		if ((m_append_gnss || m_append_gnss_time) && !date_valid) {
+			return configTICK_RATE_HZ / 100;
 		}
 
-		bool rmc_updated = false;
-		if (s->rmc_cnt != rmc_cnt_last) {
-			rmc_updated = true;
-			rmc_cnt_last = s->rmc_cnt;
-		}
+		ok = open_log(&t, date_valid, rate);
 
-		if (m_field_num > 0 && !f_log) {
-			if ((m_append_gnss || m_append_gnss_time) && !date_valid) {
-				vTaskDelay(configTICK_RATE_HZ / 100);
-				continue;
-			}
-			
-			char path[200];
+		// To get the first sample
+		gga_updated = true;
+		rmc_updated = true;
+		tick_start = tick_last_fsync = xTaskGetTickCount();
+	}
 
-			// Note: This directory is created when COMM_LOG_START is
-			//   received.
-			sprintf(path, "%slog_can/", file_basepath);
-			DIR *dir = opendir(path);
-			if (dir) {
-				int highest_index = -1;
-				struct dirent *entry;
-				while ((entry = readdir(dir)) != NULL) {
-					// Log name example: "log_001_2025-04-07_17-37-00.csv"
-					if (entry->d_type == DT_REG
-						&& strncmp(entry->d_name, "log_", 4) == 0) {
-						const char *index_start =
-							&entry->d_name[strlen("log_")];
+	TickType_t now = xTaskGetTickCount();
+	ok = ok && write_row(gga_updated, rmc_updated, pdTICKS_TO_MS(now - tick_start));
+	if (ok && now - tick_last_fsync >= 2 * configTICK_RATE_HZ) {
+		tick_last_fsync = now;
+		ok = !m_enc || vesclog_sync(m_enc);
+		fsync(m_fd);
+	}
 
-						char *digits_end;
+	if (!ok) {
+		close_log();
+	}
 
-						int index = (int)strtol(index_start, &digits_end, 10);
-						if (digits_end != index_start
-							&& index > highest_index) {
-							highest_index = index;
-						}
-					}
-				}
-				closedir(dir);
+	TickType_t period = configTICK_RATE_HZ / rate;
+	TickType_t spent = xTaskGetTickCount() - now;
+	return spent < period ? period - spent : 1;
+}
 
-				if (date_valid) {
-					sprintf(
-						path,
-						"%slog_can/log_%03d_%02d-%02d-%02d_%02d-%02d-%02d.csv",
-						file_basepath, highest_index + 1, s->rmc.yy, s->rmc.mo,
-						s->rmc.dd, s->rmc.hh, s->rmc.mm, s->rmc.ss
-					);
-				} else {
-					sprintf(
-						path, "%slog_can/log_%03d.csv", file_basepath,
-						highest_index + 1
-					);
-				}
-				f_log = fopen(path, "w");
-			}
-
-			if (f_log) {
-				// To get the first sample
-				gga_updated = true;
-				rmc_updated = true;
-
-				for (int i = 0;i < m_field_num;i++) {
-					print_header((log_header*)&m_headers[i], f_log);
-					if (i == (m_field_num - 1)) {
-						if (m_append_time || m_append_gnss_time || m_append_gnss) {
-							fprintf(f_log, ";");
-						}
-
-						if (m_append_time) {
-							print_header(&m_header_ts, f_log);
-							if (m_append_gnss_time || m_append_gnss) {
-								fprintf(f_log, ";");
-							}
-						}
-
-						if (m_append_gnss_time) {
-							print_header(&m_header_ts_gnss, f_log);
-							if (m_append_gnss) {
-								fprintf(f_log, ";");
-							}
-						}
-
-						if (m_append_gnss) {
-							print_header(&m_header_lat, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_lon, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_alt, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_hacc, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_hvel, f_log);
-						}
-
-						fprintf(f_log, "\n");
-					} else {
-						fprintf(f_log, ";");
-					}
-				}
-			}
-		}
-
-		if (m_field_num <= 0 && f_log) {
-			fclose(f_log);
-			f_log = 0;
-		}
-
-		if (f_log) {
-			for (int i = 0;i < m_field_num;i++) {
-				log_header *h = (log_header*)&m_headers[i];
-				if (h->updated) {
-					fprintf(f_log, "%.*f", h->precision, h->value);
-					h->updated = false;
-				}
-				if (i == (m_field_num - 1)) {
-					if (m_append_time || m_append_gnss_time || m_append_gnss) {
-						fprintf(f_log, ";");
-					}
-
-					if (m_append_time) {
-						fprintf(f_log, "%.3f", (float)utils_ms_today() / 1000.0);
-						if (m_append_gnss_time || m_append_gnss) {
-							fprintf(f_log, ";");
-						}
-					}
-
-					if (m_append_gnss_time) {
-						if (gga_updated) {
-							fprintf(f_log, "%.3f", (float)s->gga.ms_today / 1000.0);
-						}
-						if (m_append_gnss) {
-							fprintf(f_log, ";");
-						}
-					}
-
-					if (m_append_gnss) {
-						if (gga_updated) {
-							fprintf(f_log, "%.8f", s->gga.lat);
-						}
-						fprintf(f_log, ";");
-
-						if (gga_updated) {
-							fprintf(f_log, "%.8f", s->gga.lon);
-						}
-						fprintf(f_log, ";");
-
-						if (gga_updated) {
-							fprintf(f_log, "%.2f", s->gga.height);
-						}
-						fprintf(f_log, ";");
-
-						if (gga_updated) {
-							fprintf(f_log, "%.2f", s->gga.h_dop * 4.0);
-						}
-						fprintf(f_log, ";");
-
-						if (rmc_updated) {
-							fprintf(f_log, "%.2f", s->rmc.speed * 3.6);
-						}
-					}
-
-					fprintf(f_log, "\n");
-				} else {
-					fprintf(f_log, ";");
-				}
-			}
-
-			if (UTILS_AGE_S(tick_last_fsync) > 2.0) {
-				tick_last_fsync = xTaskGetTickCount();
-				fsync(fileno(f_log));
-			}
-		}
-
-		if (m_rate_hz < 0.1) {
-			m_rate_hz = 10.0;
-		}
-
-		float task_time = (float)(utils_ms_tot() - ms_last) / 1000.0;
-		int sleep_time = (int)((float)configTICK_RATE_HZ  * ((1.0 / m_rate_hz) - task_time));
-		if (sleep_time < 0) {
-			sleep_time = 1;
-		}
-		vTaskDelay(sleep_time);
-		ms_last = utils_ms_tot();
+static void log_task(void *arg) {
+	for (;;) {
+		vTaskDelay(log_step());
 	}
 }
 
@@ -516,70 +628,6 @@ bool log_init(void) {
 		m_headers[i].updated = false;
 	}
 
-	// Special headers
-	strcpy(m_header_ts.key, "t_day");
-	strcpy(m_header_ts.name, "Time");
-	strcpy(m_header_ts.unit, "s");
-	m_header_ts.precision = 3;
-	m_header_ts.is_relative = false;
-	m_header_ts.is_timestamp = true;
-	m_header_ts.value = 0.0;
-	m_header_ts.updated = false;
-
-	strcpy(m_header_ts_gnss.key, "t_day_pos");
-	strcpy(m_header_ts_gnss.name, "Time GNSS");
-	strcpy(m_header_ts_gnss.unit, "s");
-	m_header_ts_gnss.precision = 3;
-	m_header_ts_gnss.is_relative = false;
-	m_header_ts_gnss.is_timestamp = true;
-	m_header_ts_gnss.value = 0.0;
-	m_header_ts_gnss.updated = false;
-
-	strcpy(m_header_lat.key, "gnss_lat");
-	strcpy(m_header_lat.name, "Latitude");
-	strcpy(m_header_lat.unit, "deg");
-	m_header_lat.precision = 7;
-	m_header_lat.is_relative = false;
-	m_header_lat.is_timestamp = false;
-	m_header_lat.value = 0.0;
-	m_header_lat.updated = false;
-
-	strcpy(m_header_lon.key, "gnss_lon");
-	strcpy(m_header_lon.name, "Longitude");
-	strcpy(m_header_lon.unit, "deg");
-	m_header_lon.precision = 7;
-	m_header_lon.is_relative = false;
-	m_header_lon.is_timestamp = false;
-	m_header_lon.value = 0.0;
-	m_header_lon.updated = false;
-
-	strcpy(m_header_alt.key, "gnss_alt");
-	strcpy(m_header_alt.name, "Altitude");
-	strcpy(m_header_alt.unit, "m");
-	m_header_alt.precision = 2;
-	m_header_alt.is_relative = false;
-	m_header_alt.is_timestamp = false;
-	m_header_alt.value = 0.0;
-	m_header_alt.updated = false;
-
-	strcpy(m_header_hacc.key, "gnss_h_acc");
-	strcpy(m_header_hacc.name, "H. Accuracy GNSS");
-	strcpy(m_header_hacc.unit, "m");
-	m_header_hacc.precision = 2;
-	m_header_hacc.is_relative = false;
-	m_header_hacc.is_timestamp = false;
-	m_header_hacc.value = 0.0;
-	m_header_hacc.updated = false;
-
-	strcpy(m_header_hvel.key, "gnss_h_vel");
-	strcpy(m_header_hvel.name, "H. Speed GNSS");
-	strcpy(m_header_hvel.unit, "km/h");
-	m_header_hvel.precision = 2;
-	m_header_hvel.is_relative = false;
-	m_header_hvel.is_timestamp = false;
-	m_header_hvel.value = 0.0;
-	m_header_hvel.updated = false;
-
 	xTaskCreatePinnedToCore(log_task, "log", 3072, NULL, 8, NULL, tskNO_AFFINITY);
 
 	return true;
@@ -606,6 +654,8 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 		m_append_time = data[ind++];
 		m_append_gnss = data[ind++];
 		m_append_gnss_time = data[ind++];
+		m_binary = ind < len && (data[ind] & 1);
+		m_starts++;
 	} break;
 
 	case COMM_LOG_STOP: {
