@@ -35,6 +35,7 @@ int lispif_get_restart_cnt(void);
 void lispif_lock_lbm(void);
 void lispif_unlock_lbm(void);
 void lispif_stop(void);
+void lispif_task_wdt_set(bool panic, uint32_t timeout_ms);
 void lispif_stop_lib(void);
 bool lispif_restart(bool print, bool load_code);
 void lispif_disable_all_events(void);
