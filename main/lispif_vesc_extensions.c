@@ -3601,6 +3601,24 @@ static lbm_value ext_set_pos_time(lbm_value *args, lbm_uint argn) {
 	return ENC_SYM_TRUE;
 }
 
+// (task-wdt-enable timeout-s)
+static lbm_value ext_task_wdt_enable(lbm_value *args, lbm_uint argn) {
+	LBM_CHECK_ARGN_NUMBER(1);
+	float timeout = lbm_dec_as_float(args[0]);
+	if (timeout < 0.1) {
+		return ENC_SYM_TERROR;
+	}
+	lispif_task_wdt_set(true, (uint32_t)(timeout * 1000.0));
+	return ENC_SYM_TRUE;
+}
+
+// (task-wdt-disable)
+static lbm_value ext_task_wdt_disable(lbm_value *args, lbm_uint argn) {
+	(void)args; (void)argn;
+	lispif_task_wdt_set(false, CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000);
+	return ENC_SYM_TRUE;
+}
+
 static lbm_value ext_sleep_deep(lbm_value *args, lbm_uint argn) {
 	LBM_CHECK_ARGN_NUMBER(1);
 
@@ -7264,6 +7282,8 @@ void lispif_load_vesc_extensions(bool main_found) {
 		lbm_add_extension("sleep-light", ext_sleep_light);
 		lbm_add_extension("sleep-config-wakeup-pin", ext_sleep_config_wakeup_pin);
 		lbm_add_extension("rtc-data", ext_rtc_data);
+		lbm_add_extension("task-wdt-enable", ext_task_wdt_enable);
+		lbm_add_extension("task-wdt-disable", ext_task_wdt_disable);
 
 		// Native libraries
 		lbm_add_extension("load-native-lib", ext_load_native_lib);

@@ -35,6 +35,7 @@
 #include "esp_partition.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 
 #ifdef HW_USE_NAV
 #include "lispif_nav_extensions.h"
@@ -814,7 +815,27 @@ static void done_callback(eval_context_t *ctx) {
 	}
 }
 
+// A panicking task watchdog turns a hang, e.g. an interrupt storm, into a
+// reboot, but would also reboot during long computations. It is therefore only
+// armed by scripts that ask for it, and disarmed again whenever LBM stops so that
+// a code upload or image boot can't trigger it.
+void lispif_task_wdt_set(bool panic, uint32_t timeout_ms) {
+	esp_task_wdt_config_t cfg = {
+		.timeout_ms = timeout_ms,
+		.trigger_panic = panic,
+	};
+#if CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0
+	cfg.idle_core_mask |= 1 << 0;
+#endif
+#if CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1
+	cfg.idle_core_mask |= 1 << 1;
+#endif
+	esp_task_wdt_reconfigure(&cfg);
+}
+
 void lispif_stop(void) {
+	lispif_task_wdt_set(false, CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000);
+
 	if (!lisp_thd_running) {
 		return;
 	}
