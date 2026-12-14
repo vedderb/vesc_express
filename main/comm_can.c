@@ -25,6 +25,17 @@
 #include "esp_twai.h"
 #include "esp_twai_onchip.h"
 #include "esp_attr.h"
+#include "driver/gpio.h"
+#include "hal/twai_periph.h"
+#if SOC_TWAI_FD_SUPPORTED
+#include "hal/twaifd_ll.h"
+#define CAN_LL_SET_INTRS(id, mask)	twaifd_ll_enable_intr(TWAIFD_LL_GET_HW(id), mask)
+#define CAN_LL_INTR_BEI				TWAIFD_LL_INTR_BUS_ERR
+#else
+#include "hal/twai_ll.h"
+#define CAN_LL_SET_INTRS(id, mask)	twai_ll_set_enabled_intrs(TWAI_LL_GET_HW(id), mask)
+#define CAN_LL_INTR_BEI				TWAI_LL_INTR_BEI
+#endif
 #include "freertos/queue.h"
 #include "comm_can.h"
 #include "datatypes.h"
@@ -57,6 +68,7 @@ static psw_status psw_stat[CAN_STATUS_MSGS_TO_STORE];
 #define RXBUF_LEN					50
 
 #define TXBUF_LEN 21
+#define CAN_BEI_REARM_MS			10
 
 // How long received frames are forwarded after it was asked for
 #define FWD_TIMEOUT_MS				3000
@@ -85,6 +97,9 @@ typedef struct {
 	volatile TickType_t recover_tick;
 	volatile bool recover_pending;
 	volatile int recovery_cnt;
+	int ctrl_id;
+	volatile bool bei_off;
+	volatile TickType_t bei_off_tick;
 } can_state_t;
 
 static DRAM_ATTR can_state_t can_state;
@@ -675,6 +690,55 @@ static bool IRAM_ATTR can_state_change(
 	return wake == pdTRUE;
 }
 
+// A stuck-dominant RX line, e.g. from an unpowered transceiver, makes the
+// controller raise a bus error every few bit times, which leaves no CPU time
+// for any task. Every bus error turns that interrupt off and process_task turns
+// it on again CAN_BEI_REARM_MS later. As only a task can re-arm it, the
+// interrupt can never starve the code that re-enables it.
+static bool IRAM_ATTR can_error(twai_node_handle_t node, const twai_error_event_data_t *event, void *arg) {
+	can_state_t *state = arg;
+	BaseType_t wake = pdFALSE;
+	if (state->ctrl_id >= 0) {
+		CAN_LL_SET_INTRS(state->ctrl_id, TWAI_LL_DRIVER_INTERRUPTS & ~CAN_LL_INTR_BEI);
+		state->bei_off_tick = xTaskGetTickCountFromISR();
+		state->bei_off = true;
+		xSemaphoreGiveFromISR(proc_sem, &wake);
+	}
+	return wake == pdTRUE;
+}
+
+static void can_bei_rearm(can_state_t *state) {
+	if (!state->bei_off || (TickType_t)(xTaskGetTickCount() - state->bei_off_tick) < pdMS_TO_TICKS(CAN_BEI_REARM_MS) ||
+			!state->send_mutex || xSemaphoreTake(state->send_mutex, 0) != pdTRUE) {
+		return;
+	}
+	// Under send_mutex, so the node is not restarted meanwhile
+	if (state->node && state->bei_off) {
+		state->bei_off = false;
+		CAN_LL_SET_INTRS(state->ctrl_id, TWAI_LL_DRIVER_INTERRUPTS);
+	}
+	xSemaphoreGive(state->send_mutex);
+}
+
+// Controller that drives pin_tx, or -1. The driver does not expose it.
+static int can_ctrl_find(int pin_tx) {
+#if SOC_TWAI_CONTROLLER_NUM == 1
+	(void)pin_tx;
+	return 0;
+#else
+	gpio_io_config_t io;
+	if (gpio_get_io_config(pin_tx, &io) != ESP_OK) {
+		return -1;
+	}
+	for (int i = 0; i < SOC_TWAI_CONTROLLER_NUM; i++) {
+		if (io.sig_out == twai_periph_signals[i].tx_sig) {
+			return i;
+		}
+	}
+	return -1;
+#endif
+}
+
 static void can_reset_tx(can_state_t *state) {
 	xQueueReset(state->tx_free);
 	for (int i = 0; i < TXBUF_LEN; i++) {
@@ -732,9 +796,12 @@ static bool can_node_start_locked(can_state_t *state, int pin_tx, int pin_rx, ui
 		.on_rx_done = can_rx_done,
 		.on_tx_done = can_tx_done,
 		.on_state_change = can_state_change,
+		.on_error = can_error,
 	};
 	esp_err_t res = twai_new_node_onchip(&config, &state->node);
 	if (res == ESP_OK) {
+		state->ctrl_id = can_ctrl_find(pin_tx);
+		state->bei_off = false;
 		res = twai_node_register_event_callbacks(state->node, &callbacks, state);
 	}
 	if (res == ESP_OK) {
@@ -810,10 +877,10 @@ static void fwd_frame(can_message_t *msg) {
 
 static void process_task(void *arg) {
 	for (;;) {
-		bool reclaim = can_state.recover_pending;
+		bool reclaim = can_state.recover_pending || can_state.bei_off;
 
 #if defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32S31)
-		reclaim = reclaim || can2_state.recover_pending;
+		reclaim = reclaim || can2_state.recover_pending || can2_state.bei_off;
 #endif
 
 		xSemaphoreTake(proc_sem, reclaim ? pdMS_TO_TICKS(10) : portMAX_DELAY);
@@ -821,6 +888,10 @@ static void process_task(void *arg) {
 		can_recover(&can_state);
 #if defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32S31)
 		can_recover(&can2_state);
+#endif
+		can_bei_rearm(&can_state);
+#if defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32S31)
+		can_bei_rearm(&can2_state);
 #endif
 
 		can_message_t rx_message;
