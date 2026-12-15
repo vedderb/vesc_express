@@ -26,6 +26,7 @@ extern const char* lbm_error_str_parse_token;
 extern const char* lbm_error_str_parse_dot;
 extern const char* lbm_error_str_parse_close;
 extern const char* lbm_error_str_num_args;
+extern const char* lbm_error_str_flash_full;
 extern const char* lbm_error_str_forbidden_in_atomic;
 extern const char* lbm_error_str_no_number;
 extern const char* lbm_error_str_not_a_boolean;

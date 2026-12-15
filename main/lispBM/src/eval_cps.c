@@ -4570,7 +4570,9 @@ static void cont_read_next_token(eval_context_t *ctx) {
         r = lbm_add_symbol_base(tokpar_sym_str, &symbol_id);
       }
       if (!r) {
-        READ_ERROR_CTX(lbm_channel_row(chan), lbm_channel_column(chan));
+        // The symbol table is in the image.
+        lbm_set_error_reason((char*)lbm_error_str_flash_full);
+        ERROR_CTX(ENC_SYM_EERROR);
       }
     }
     ctx->r = lbm_enc_sym(symbol_id);

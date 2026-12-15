@@ -227,12 +227,28 @@ static uint64_t read_u64(int32_t index) {
 }
 #endif
 
+extern lbm_const_heap_t image_const_heap;
+extern lbm_uint image_const_heap_start_ix;
+
+// First image word above the constant heap.
+static int32_t const_heap_end(void) {
+  return (int32_t)(image_const_heap_start_ix +
+                   image_const_heap.next * (sizeof(lbm_uint) / sizeof(uint32_t)));
+}
+
 // Write_u32 is only for writing within the bootable
 // area of the image. it is sometimes convenient to be able to
 // write upwards or downwards in this area selectively.
 // Direction influences if the index incs or decs.
 static bool write_u32(uint32_t w, int32_t *i, bool direction) {
-  bool r = image_write(w, *i, false);
+  bool r;
+  if (*i < const_heap_end()) {
+    // Image full. Don't leave a partial image to boot.
+    lbm_image_invalidate();
+    r = false;
+  } else {
+    r = image_write(w, *i, false);
+  }
   (*i) += direction ? 1 : -1;
   return r;
 }
@@ -1039,9 +1055,10 @@ bool lbm_image_save_global_env(void) {
         lbm_value val_field  = lbm_cdr(lbm_car(curr));
 
         if (lbm_is_constant(val_field)) {
-          write_u32(BINDING_CONST, &write_index, DOWNWARDS);
-          write_lbm_value(name_field, &write_index, DOWNWARDS);
-          write_lbm_value(val_field, &write_index, DOWNWARDS);
+          bool r = write_u32(BINDING_CONST, &write_index, DOWNWARDS);
+          r = r && write_lbm_value(name_field, &write_index, DOWNWARDS);
+          r = r && write_lbm_value(val_field, &write_index, DOWNWARDS);
+          if (!r) return false;
         } else {
           int fv_size = image_flatten_size(&st, val_field);
           if (fv_size > 0) {
@@ -1150,6 +1167,11 @@ bool lbm_image_save_constant_heap_ix(void) {
   return r;
 }
 
+bool lbm_image_invalidate(void) {
+  // Clear IMAGE_INITIALIZED.
+  return image_write(0, (int32_t)image_size - 1, false);
+}
+
 bool lbm_image_exists(void) {
   uint32_t val = read_u32((int32_t)image_size - 1);
   return val == IMAGE_INITIALIZED;
@@ -1165,6 +1187,9 @@ void lbm_image_init(uint32_t* image_mem_address,
   image_has_extensions = false;
   image_version = NULL;
   last_const_heap_ix = 0;
+  // Stale until lbm_image_boot sets it.
+  image_const_heap_start_ix = 0;
+  image_const_heap.next = 0;
 }
 
 void lbm_image_create(char *version_str) {
