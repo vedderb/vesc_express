@@ -164,8 +164,8 @@ void conf_custom_process_cmd(
 			uint8_t *xml_data = 0;
 			int xml_len       = get_xml(&xml_data);
 
-			if ((len_conf + ofs_conf) > xml_len
-				|| len_conf > (PACKET_MAX_PL_LEN - 10)) {
+			if (ofs_conf < 0 || len_conf < 0 || len_conf > (PACKET_MAX_PL_LEN - 10)
+				|| ofs_conf > xml_len - len_conf) {
 				break;
 			}
 
