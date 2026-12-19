@@ -4152,9 +4152,44 @@ static lbm_value ext_f_readline(lbm_value *args, lbm_uint argn) {
 	return res;
 }
 
-// (f-write file buf) -> t, nil
+static bool write_buffer_range(lbm_value *args, lbm_uint argn, const uint8_t **data, size_t *len) {
+	const lbm_array_header_t *buf = lbm_dec_array_r(args[0]);
+	if (!buf || (buf->size && !buf->data)) {
+		return false;
+	}
+
+	*data = (const uint8_t*)buf->data;
+	*len = buf->size;
+	for (lbm_uint i = 1;i < argn;i++) {
+		lbm_type type = lbm_type_of_functional(args[i]);
+		if (!lbm_is_number(args[i]) || type == LBM_TYPE_FLOAT || type == LBM_TYPE_DOUBLE) {
+			return false;
+		}
+
+		uint64_t n = lbm_dec_as_u64(args[i]);
+		if (n > *len) {
+			return false;
+		}
+		if (i == 1) {
+			if (n) {
+				*data += n;
+			}
+			*len -= n;
+		} else {
+			*len = n;
+		}
+	}
+
+	return true;
+}
+
+// (f-write file buf [offset [length]]) -> t
 static lbm_value ext_f_write(lbm_value *args, lbm_uint argn) {
-	if (!lbm_is_number(args[0]) || !lbm_is_array_r(args[1])) {
+	LBM_CHECK_ARGN_RANGE(2, 4);
+
+	const uint8_t *data;
+	size_t len;
+	if (!lbm_is_number(args[0]) || !write_buffer_range(args + 1, argn - 1, &data, &len)) {
 		lbm_set_error_reason((char*)lbm_error_str_incorrect_arg);
 		return ENC_SYM_TERROR;
 	}
@@ -4165,18 +4200,12 @@ static lbm_value ext_f_write(lbm_value *args, lbm_uint argn) {
 		return ENC_SYM_EERROR;
 	}
 
-	lbm_array_header_t *array = (lbm_array_header_t *)lbm_car(args[1]);
-	lbm_value res = ENC_SYM_EERROR;
-	if (array) {
-		int wr = fwrite(array->data, 1, array->size, f);
-		if (wr == array->size) {
-			res = ENC_SYM_TRUE;
-		} else {
-			lbm_set_error_reason("Could not write to file.");
-		}
+	if (len && fwrite(data, 1, len, f) != len) {
+		lbm_set_error_reason("Could not write to file.");
+		return ENC_SYM_EERROR;
 	}
 
-	return res;
+	return ENC_SYM_TRUE;
 }
 
 // (f-tell file) -> position
@@ -4438,7 +4467,7 @@ static lbm_value ext_f_rename(lbm_value *args, lbm_uint argn) {
 	return res;
 }
 
-// (f-sync file) -> t, nil
+// (f-sync file) -> t
 static lbm_value ext_f_sync(lbm_value *args, lbm_uint argn) {
 	LBM_CHECK_ARGN_NUMBER(1);
 
@@ -4448,7 +4477,17 @@ static lbm_value ext_f_sync(lbm_value *args, lbm_uint argn) {
 		return ENC_SYM_EERROR;
 	}
 
-	return fsync(fileno(f)) == 0 ? ENC_SYM_TRUE : ENC_SYM_EERROR;
+	if (fflush(f) != 0) {
+		lbm_set_error_reason("Could not flush file.");
+		return ENC_SYM_EERROR;
+	}
+
+	if (fsync(fileno(f)) != 0) {
+		lbm_set_error_reason("Could not sync file.");
+		return ENC_SYM_EERROR;
+	}
+
+	return ENC_SYM_TRUE;
 }
 
 // (f-fatinfo) -> (MB-free MB-total)
@@ -5473,8 +5512,10 @@ static lbm_value ext_uart_stop(lbm_value *args, lbm_uint argn) {
 	return ENC_SYM_TRUE;
 }
 
+// (uart-write buf [offset [length]]) or (uart-write list)
 static lbm_value ext_uart_write(lbm_value *args, lbm_uint argn) {
-	if (argn != 1 || (!lbm_is_cons(args[0]) && !lbm_is_array_r(args[0]))) {
+	LBM_CHECK_ARGN_RANGE(1, 3);
+	if (!lbm_is_array_r(args[0]) && !(argn == 1 && lbm_is_cons(args[0]))) {
 		return ENC_SYM_EERROR;
 	}
 
@@ -5482,15 +5523,14 @@ static lbm_value ext_uart_write(lbm_value *args, lbm_uint argn) {
 		return ENC_SYM_NIL;
 	}
 
-	const int max_len = 50;
-	uint8_t to_send[max_len];
-	uint8_t *to_send_ptr = to_send;
-	int ind = 0;
+	uint8_t to_send[50];
+	const uint8_t *to_send_ptr = to_send;
+	size_t ind = 0;
 
 	if (lbm_is_array_r(args[0])) {
-		lbm_array_header_t *array = (lbm_array_header_t *)lbm_car(args[0]);
-		to_send_ptr = (uint8_t*)array->data;
-		ind = array->size;
+		if (!write_buffer_range(args, argn, &to_send_ptr, &ind)) {
+			return ENC_SYM_EERROR;
+		}
 	} else {
 		lbm_value curr = args[0];
 		while (lbm_is_cons(curr)) {
@@ -5502,7 +5542,7 @@ static lbm_value ext_uart_write(lbm_value *args, lbm_uint argn) {
 				return ENC_SYM_EERROR;
 			}
 
-			if (ind == max_len) {
+			if (ind == sizeof(to_send)) {
 				break;
 			}
 
@@ -5510,7 +5550,9 @@ static lbm_value ext_uart_write(lbm_value *args, lbm_uint argn) {
 		}
 	}
 	// This may take a while for large buffer, while lbm is blocked.
-	uart_write_bytes(m_uart_selected,to_send_ptr, ind);
+	if (ind) {
+		uart_write_bytes(m_uart_selected, to_send_ptr, ind);
+	}
 	return ENC_SYM_TRUE;
 }
 
