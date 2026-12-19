@@ -55,7 +55,6 @@
 #include "nvs.h"
 #include "print.h"
 #include "utils.h"
-#include "rb.h"
 #include "crc.h"
 #include "bms.h"
 #include "nmea.h"
@@ -78,6 +77,7 @@
 #endif
 #if CONFIG_ESP_WIFI_ENABLED && !CONFIG_IDF_TARGET_ESP32P4
 #include "esp_now.h"
+#include "freertos/queue.h"
 #include "esp_crc.h"
 #endif
 #include "driver/i2c_master.h"
@@ -2285,21 +2285,17 @@ typedef struct {
 	uint8_t src[6];
 	uint8_t des[6];
 	int rssi;
-} esp_now_send_data;
+} esp_now_rx_data_t;
 
 #define ESP_NOW_RX_BUFFER_ELEMENTS		10
-static rb_t esp_now_rx_rb;
-static esp_now_send_data esp_now_rx_data[ESP_NOW_RX_BUFFER_ELEMENTS];
-static SemaphoreHandle_t esp_now_rx_sem;
+static QueueHandle_t esp_now_rx_queue;
 
 static void esp_rx_fun(void *arg) {
 	(void)arg;
 
 	for (;;) {
-		xSemaphoreTake(esp_now_rx_sem, 10 / portTICK_PERIOD_MS);
-
-		esp_now_send_data data;
-		if (!rb_pop(&esp_now_rx_rb, &data)) {
+		esp_now_rx_data_t data;
+		if (xQueueReceive(esp_now_rx_queue, &data, portMAX_DELAY) != pdTRUE) {
 			continue;
 		}
 
@@ -2355,7 +2351,7 @@ static void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_stat
 
 static void espnow_recv_cb(const esp_now_recv_info_t *esp_now_info, const uint8_t *data, int data_len) {
 	if (event_esp_now_rx_en || esp_now_recv_cid >= 0) {
-		esp_now_send_data sdata;
+		esp_now_rx_data_t sdata;
 
 		sdata.data = malloc(data_len);
 		if (!sdata.data) {
@@ -2368,9 +2364,7 @@ static void espnow_recv_cb(const esp_now_recv_info_t *esp_now_info, const uint8_
 		memcpy(sdata.des, esp_now_info->des_addr, 6);
 		sdata.rssi = esp_now_info->rx_ctrl->rssi;
 
-		if (rb_insert(&esp_now_rx_rb, &sdata)) {
-			xSemaphoreGive(esp_now_rx_sem);
-		} else {
+		if (xQueueSend(esp_now_rx_queue, &sdata, 0) != pdTRUE) {
 			free(sdata.data);
 		}
 	}
@@ -2419,9 +2413,19 @@ static lbm_value ext_esp_now_start(lbm_value *args, lbm_uint argn) {
 			return ENC_SYM_EERROR;
 		}
 
-		esp_now_rx_sem = xSemaphoreCreateBinary();
-		rb_init(&esp_now_rx_rb, esp_now_rx_data, sizeof(esp_now_send_data), ESP_NOW_RX_BUFFER_ELEMENTS);
-		xTaskCreate(esp_rx_fun, "esp_rx", 2048, NULL, 3, NULL);
+		esp_now_rx_queue = xQueueCreate(ESP_NOW_RX_BUFFER_ELEMENTS, sizeof(esp_now_rx_data_t));
+		if (!esp_now_rx_queue) {
+			esp_now_deinit();
+			return ENC_SYM_EERROR;
+		}
+
+		if (xTaskCreate(esp_rx_fun, "esp_rx", 2048, NULL, 3, NULL) != pdPASS) {
+			vQueueDelete(esp_now_rx_queue);
+			esp_now_rx_queue = NULL;
+			esp_now_deinit();
+			return ENC_SYM_EERROR;
+		}
+
 		esp_now_recv_cid = -1;
 
 		esp_now_register_send_cb(espnow_send_cb);
