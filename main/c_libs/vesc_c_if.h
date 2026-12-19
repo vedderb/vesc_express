@@ -270,6 +270,16 @@ typedef struct {
 	bool (*rgbled_init)(int pin, unsigned int timing_preset);
 	void (*rgbled_deinit)(int pin);
 	void (*rgbled_update)(int pin, uint8_t *data, size_t size);
+
+	// For libraries that generate LispBM bytecode. lbm_bc_format is 0 when
+	// the firmware has no bytecode support.
+	uint32_t lbm_bc_format;
+	bool (*lbm_global_env_lookup)(lbm_value *res, lbm_value sym);
+	int (*lbm_create_lisp_array)(lbm_value *value, lbm_uint num_elt);
+	const char* (*lbm_get_name_by_symbol)(lbm_uint sym);
+	bool (*lbm_dyn_lib_find)(const char *name, const char **code);
+	lbm_value (*lbm_bc_create)(const uint8_t *chunk, lbm_uint avail, bool has_offset,
+			bool is_const, const lbm_value *consts, lbm_uint nconsts);
 } vesc_c_if;
 
 typedef struct {
@@ -315,7 +325,7 @@ typedef struct {
 #endif
 
 // Put this at the beginning of your source file
-#define HEADER		volatile int __attribute__((__section__(".program_ptr"))) prog_ptr;
+#define HEADER		volatile int __attribute__((__section__(".program_ptr"), visibility("hidden"))) prog_ptr;
 
 // Init function
 #define INIT_FUN	bool __attribute__((__section__(".init_fun"))) init
@@ -348,6 +358,6 @@ typedef struct {
 // The argument that was set in the init function (same as the one you get in stop_fun)
 #define ARG			(*VESC_IF->get_arg(PROG_ADDR))
 
-extern volatile int prog_ptr;
+extern volatile int prog_ptr __attribute__((visibility("hidden")));
 
 #endif  // VESC_C_IF_H

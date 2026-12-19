@@ -957,7 +957,7 @@ bool lispif_restart(bool print, bool load_code) {
 			lbm_add_eval_symbols();
 			lbm_eval_init_events(30);
 
-			xTaskCreatePinnedToCore(eval_thread, "lbm_eval", 3072, NULL, 6, NULL, tskNO_AFFINITY);
+			xTaskCreatePinnedToCore(eval_thread, "lbm_eval", 3584, NULL, 6, NULL, tskNO_AFFINITY);
 			lisp_thd_running = true;
 
 			lbm_pause_eval();
@@ -975,7 +975,7 @@ bool lispif_restart(bool print, bool load_code) {
 		if (lbm_get_symbol_by_name("main", &main_sym)) {
 			lbm_value binding;
 			if (lbm_global_env_lookup(&binding, lbm_enc_sym(main_sym))) {
-				if (lbm_is_cons(binding) && lbm_car(binding) == ENC_SYM_CLOSURE) {
+				if ((lbm_is_cons(binding) && lbm_car(binding) == ENC_SYM_CLOSURE) || lbm_is_bytecode(binding)) {
 					code_data = "(main)";
 					main_found = true;
 				}
