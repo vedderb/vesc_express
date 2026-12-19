@@ -18,7 +18,6 @@ set(COMPONENT_SRCS
 "nmea.c"
 "utils.c"
 "flash_helper.c"
-"rb.c"
 "bms.c"
 "log_comm.c"
 "digital_filter.c"
