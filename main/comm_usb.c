@@ -28,6 +28,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include "esp_log.h"
+#include "esp_system.h"
 #include "hal/usb_serial_jtag_ll.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -79,6 +80,21 @@ static void send_packet_raw(unsigned char *buffer, unsigned int len) {
 }
 
 void comm_usb_init(void) {
+#if CONFIG_IDF_TARGET_ESP32S31
+	if (esp_reset_reason() == ESP_RST_SW) {
+		PERIPH_RCC_ATOMIC() {
+			usb_serial_jtag_ll_enable_bus_clock(true);
+		}
+		const usb_serial_jtag_pull_override_vals_t detached = { .dp_pd = true, .dm_pd = true };
+		usb_serial_jtag_ll_phy_enable_pull_override(&detached);
+		vTaskDelay(pdMS_TO_TICKS(300));
+		PERIPH_RCC_ATOMIC() {
+			usb_serial_jtag_ll_reset_register();
+		}
+		usb_serial_jtag_ll_phy_disable_pull_override();
+	}
+#endif
+
 	usb_serial_jtag_driver_config_t usb_serial_jtag_config;
 	usb_serial_jtag_config.rx_buffer_size = 1024;
 	usb_serial_jtag_config.tx_buffer_size = 256;

@@ -55,7 +55,6 @@
 #include "nvs.h"
 #include "print.h"
 #include "utils.h"
-#include "rb.h"
 #include "crc.h"
 #include "bms.h"
 #include "nmea.h"
@@ -78,6 +77,7 @@
 #endif
 #if CONFIG_ESP_WIFI_ENABLED && !CONFIG_IDF_TARGET_ESP32P4
 #include "esp_now.h"
+#include "freertos/queue.h"
 #include "esp_crc.h"
 #endif
 #include "driver/i2c_master.h"
@@ -2285,21 +2285,17 @@ typedef struct {
 	uint8_t src[6];
 	uint8_t des[6];
 	int rssi;
-} esp_now_send_data;
+} esp_now_rx_data_t;
 
 #define ESP_NOW_RX_BUFFER_ELEMENTS		10
-static rb_t esp_now_rx_rb;
-static esp_now_send_data esp_now_rx_data[ESP_NOW_RX_BUFFER_ELEMENTS];
-static SemaphoreHandle_t esp_now_rx_sem;
+static QueueHandle_t esp_now_rx_queue;
 
 static void esp_rx_fun(void *arg) {
 	(void)arg;
 
 	for (;;) {
-		xSemaphoreTake(esp_now_rx_sem, 10 / portTICK_PERIOD_MS);
-
-		esp_now_send_data data;
-		if (!rb_pop(&esp_now_rx_rb, &data)) {
+		esp_now_rx_data_t data;
+		if (xQueueReceive(esp_now_rx_queue, &data, portMAX_DELAY) != pdTRUE) {
 			continue;
 		}
 
@@ -2355,7 +2351,7 @@ static void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_stat
 
 static void espnow_recv_cb(const esp_now_recv_info_t *esp_now_info, const uint8_t *data, int data_len) {
 	if (event_esp_now_rx_en || esp_now_recv_cid >= 0) {
-		esp_now_send_data sdata;
+		esp_now_rx_data_t sdata;
 
 		sdata.data = malloc(data_len);
 		if (!sdata.data) {
@@ -2368,9 +2364,7 @@ static void espnow_recv_cb(const esp_now_recv_info_t *esp_now_info, const uint8_
 		memcpy(sdata.des, esp_now_info->des_addr, 6);
 		sdata.rssi = esp_now_info->rx_ctrl->rssi;
 
-		if (rb_insert(&esp_now_rx_rb, &sdata)) {
-			xSemaphoreGive(esp_now_rx_sem);
-		} else {
+		if (xQueueSend(esp_now_rx_queue, &sdata, 0) != pdTRUE) {
 			free(sdata.data);
 		}
 	}
@@ -2419,9 +2413,19 @@ static lbm_value ext_esp_now_start(lbm_value *args, lbm_uint argn) {
 			return ENC_SYM_EERROR;
 		}
 
-		esp_now_rx_sem = xSemaphoreCreateBinary();
-		rb_init(&esp_now_rx_rb, esp_now_rx_data, sizeof(esp_now_send_data), ESP_NOW_RX_BUFFER_ELEMENTS);
-		xTaskCreate(esp_rx_fun, "esp_rx", 2048, NULL, 3, NULL);
+		esp_now_rx_queue = xQueueCreate(ESP_NOW_RX_BUFFER_ELEMENTS, sizeof(esp_now_rx_data_t));
+		if (!esp_now_rx_queue) {
+			esp_now_deinit();
+			return ENC_SYM_EERROR;
+		}
+
+		if (xTaskCreate(esp_rx_fun, "esp_rx", 2048, NULL, 3, NULL) != pdPASS) {
+			vQueueDelete(esp_now_rx_queue);
+			esp_now_rx_queue = NULL;
+			esp_now_deinit();
+			return ENC_SYM_EERROR;
+		}
+
 		esp_now_recv_cid = -1;
 
 		esp_now_register_send_cb(espnow_send_cb);
@@ -4148,9 +4152,44 @@ static lbm_value ext_f_readline(lbm_value *args, lbm_uint argn) {
 	return res;
 }
 
-// (f-write file buf) -> t, nil
+static bool write_buffer_range(lbm_value *args, lbm_uint argn, const uint8_t **data, size_t *len) {
+	const lbm_array_header_t *buf = lbm_dec_array_r(args[0]);
+	if (!buf || (buf->size && !buf->data)) {
+		return false;
+	}
+
+	*data = (const uint8_t*)buf->data;
+	*len = buf->size;
+	for (lbm_uint i = 1;i < argn;i++) {
+		lbm_type type = lbm_type_of_functional(args[i]);
+		if (!lbm_is_number(args[i]) || type == LBM_TYPE_FLOAT || type == LBM_TYPE_DOUBLE) {
+			return false;
+		}
+
+		uint64_t n = lbm_dec_as_u64(args[i]);
+		if (n > *len) {
+			return false;
+		}
+		if (i == 1) {
+			if (n) {
+				*data += n;
+			}
+			*len -= n;
+		} else {
+			*len = n;
+		}
+	}
+
+	return true;
+}
+
+// (f-write file buf [offset [length]]) -> t
 static lbm_value ext_f_write(lbm_value *args, lbm_uint argn) {
-	if (!lbm_is_number(args[0]) || !lbm_is_array_r(args[1])) {
+	LBM_CHECK_ARGN_RANGE(2, 4);
+
+	const uint8_t *data;
+	size_t len;
+	if (!lbm_is_number(args[0]) || !write_buffer_range(args + 1, argn - 1, &data, &len)) {
 		lbm_set_error_reason((char*)lbm_error_str_incorrect_arg);
 		return ENC_SYM_TERROR;
 	}
@@ -4161,18 +4200,12 @@ static lbm_value ext_f_write(lbm_value *args, lbm_uint argn) {
 		return ENC_SYM_EERROR;
 	}
 
-	lbm_array_header_t *array = (lbm_array_header_t *)lbm_car(args[1]);
-	lbm_value res = ENC_SYM_EERROR;
-	if (array) {
-		int wr = fwrite(array->data, 1, array->size, f);
-		if (wr == array->size) {
-			res = ENC_SYM_TRUE;
-		} else {
-			lbm_set_error_reason("Could not write to file.");
-		}
+	if (len && fwrite(data, 1, len, f) != len) {
+		lbm_set_error_reason("Could not write to file.");
+		return ENC_SYM_EERROR;
 	}
 
-	return res;
+	return ENC_SYM_TRUE;
 }
 
 // (f-tell file) -> position
@@ -4434,7 +4467,7 @@ static lbm_value ext_f_rename(lbm_value *args, lbm_uint argn) {
 	return res;
 }
 
-// (f-sync file) -> t, nil
+// (f-sync file) -> t
 static lbm_value ext_f_sync(lbm_value *args, lbm_uint argn) {
 	LBM_CHECK_ARGN_NUMBER(1);
 
@@ -4444,7 +4477,17 @@ static lbm_value ext_f_sync(lbm_value *args, lbm_uint argn) {
 		return ENC_SYM_EERROR;
 	}
 
-	return fsync(fileno(f)) == 0 ? ENC_SYM_TRUE : ENC_SYM_EERROR;
+	if (fflush(f) != 0) {
+		lbm_set_error_reason("Could not flush file.");
+		return ENC_SYM_EERROR;
+	}
+
+	if (fsync(fileno(f)) != 0) {
+		lbm_set_error_reason("Could not sync file.");
+		return ENC_SYM_EERROR;
+	}
+
+	return ENC_SYM_TRUE;
 }
 
 // (f-fatinfo) -> (MB-free MB-total)
@@ -5576,8 +5619,10 @@ static lbm_value ext_uart_stop(lbm_value *args, lbm_uint argn) {
 	return ENC_SYM_TRUE;
 }
 
+// (uart-write buf [offset [length]]) or (uart-write list)
 static lbm_value ext_uart_write(lbm_value *args, lbm_uint argn) {
-	if (argn != 1 || (!lbm_is_cons(args[0]) && !lbm_is_array_r(args[0]))) {
+	LBM_CHECK_ARGN_RANGE(1, 3);
+	if (!lbm_is_array_r(args[0]) && !(argn == 1 && lbm_is_cons(args[0]))) {
 		return ENC_SYM_EERROR;
 	}
 
@@ -5585,15 +5630,14 @@ static lbm_value ext_uart_write(lbm_value *args, lbm_uint argn) {
 		return ENC_SYM_NIL;
 	}
 
-	const int max_len = 50;
-	uint8_t to_send[max_len];
-	uint8_t *to_send_ptr = to_send;
-	int ind = 0;
+	uint8_t to_send[50];
+	const uint8_t *to_send_ptr = to_send;
+	size_t ind = 0;
 
 	if (lbm_is_array_r(args[0])) {
-		lbm_array_header_t *array = (lbm_array_header_t *)lbm_car(args[0]);
-		to_send_ptr = (uint8_t*)array->data;
-		ind = array->size;
+		if (!write_buffer_range(args, argn, &to_send_ptr, &ind)) {
+			return ENC_SYM_EERROR;
+		}
 	} else {
 		lbm_value curr = args[0];
 		while (lbm_is_cons(curr)) {
@@ -5605,7 +5649,7 @@ static lbm_value ext_uart_write(lbm_value *args, lbm_uint argn) {
 				return ENC_SYM_EERROR;
 			}
 
-			if (ind == max_len) {
+			if (ind == sizeof(to_send)) {
 				break;
 			}
 
@@ -5613,7 +5657,9 @@ static lbm_value ext_uart_write(lbm_value *args, lbm_uint argn) {
 		}
 	}
 	// This may take a while for large buffer, while lbm is blocked.
-	uart_write_bytes(m_uart_selected,to_send_ptr, ind);
+	if (ind) {
+		uart_write_bytes(m_uart_selected, to_send_ptr, ind);
+	}
 	return ENC_SYM_TRUE;
 }
 
