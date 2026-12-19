@@ -27,6 +27,7 @@
 
 // Functions
 bool log_init(void);
+uint8_t log_file_info(const char *path, uint32_t size, uint8_t *info);
 esp_err_t log_mount_card(int pin_mosi, int pin_miso, int pin_sck, int pin_cs, int freq);
 esp_err_t log_mount_card_sdmmc(int slot, int width, int freq);
 void log_unmount_card(void);
