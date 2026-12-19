@@ -379,6 +379,9 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	} break;
 
 	case COMM_FORWARD_CAN:
+		if (len < 1) {
+			break;
+		}
 		send_func_can_fwd = reply_func;
 		comm_can_send_buffer(data[0], data + 1, len - 1, 0);
 		break;
@@ -499,7 +502,8 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		int32_t len_conf = buffer_get_int32(data, &ind);
 		int32_t ofs_conf = buffer_get_int32(data, &ind);
 
-		if ((len_conf + ofs_conf) > DATA_MAIN_CONFIG_T__SIZE || len_conf > (PACKET_MAX_PL_LEN - 10)) {
+		if (ofs_conf < 0 || len_conf < 0 || len_conf > (PACKET_MAX_PL_LEN - 10) ||
+				ofs_conf > DATA_MAIN_CONFIG_T__SIZE - len_conf) {
 			break;
 		}
 
@@ -832,9 +836,8 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		int32_t len_qml = buffer_get_int32(data, &ind);
 		int32_t ofs_qml = buffer_get_int32(data, &ind);
 
-		if (ofs_qml < 0 || len_qml < 0 ||
-				(len_qml + ofs_qml) > (int32_t)data_qml_hw_len ||
-				len_qml > (PACKET_MAX_PL_LEN - 10)) {
+		if (ofs_qml < 0 || len_qml < 0 || len_qml > (PACKET_MAX_PL_LEN - 10) ||
+				ofs_qml > (int32_t)data_qml_hw_len - len_qml) {
 			break;
 		}
 
@@ -874,7 +877,8 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			break;
 		}
 
-		if ((len_qml + ofs_qml) > qmlui_len || len_qml > (PACKET_MAX_PL_LEN - 10)) {
+		if (ofs_qml < 0 || len_qml < 0 || len_qml > (PACKET_MAX_PL_LEN - 10) ||
+				ofs_qml > qmlui_len - len_qml) {
 			break;
 		}
 
