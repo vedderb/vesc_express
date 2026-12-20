@@ -28,11 +28,15 @@ idf.py set-target <target>
 
 where target is esp32, esp32c3, esp32c6, esp32s3, esp32s31 or esp32p4. You will need to run a fullclean or remove the build directory when changing targets.
 
-Each hardware target uses its matching `sdkconfig.defaults.<hw_target>` profile.
+Board profiles live in [sdkconfigs/](sdkconfigs/). CMake first looks for
+`sdkconfig.defaults.<hw_target>` and falls back to `sdkconfig.defaults.<idf_target>`.
+Add a board profile when flash or PSRAM settings differ from the shared defaults.
 
-Boards that need non-default flash or PSRAM settings should instead provide their own minimal `sdkconfig.defaults.<hw_target>` file next to the shared target configs in the repository root.
+ESP-IDF generates `sdkconfig` in the project root by default. Use
+`-DSDKCONFIG=<path>` to select a different location.
 
-The defaults contain only settings exported by `idf.py save-defconfig`. After configuring the selected hardware, run this command and copy the generated `sdkconfig.defaults` to its `sdkconfig.defaults.<hw_target>` profile.
+To update a profile, run `idf.py save-defconfig` and copy the generated
+`sdkconfig.defaults` to the corresponding file in `sdkconfigs/`.
 
 Once the toolchain is set up in the current path, the project can be built with
 
