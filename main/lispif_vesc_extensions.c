@@ -3975,7 +3975,6 @@ static lbm_value ext_f_connect_nand(lbm_value *args, lbm_uint argn) {
 	return res ? ENC_SYM_TRUE : ENC_SYM_NIL;
 }
 
-#ifdef HW_INTERNAL_FS
 // (f-connect-storage) -> t or nil
 static lbm_value ext_f_connect_storage(lbm_value *args, lbm_uint argn) {
 	(void)args;
@@ -4010,16 +4009,13 @@ static lbm_value ext_f_storage_info(lbm_value *args, lbm_uint argn) {
 
 	return out;
 }
-#endif
 
 // (f-disconnect) -> t
 static lbm_value ext_f_disconnect(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
 	log_unmount_card();
 	log_unmount_nand_flash();
-#ifdef HW_INTERNAL_FS
 	log_unmount_storage();
-#endif
 	return ENC_SYM_TRUE;
 }
 
@@ -7236,10 +7232,10 @@ void lispif_load_vesc_extensions(bool main_found) {
 		// File System
 		lbm_add_extension("f-connect", ext_f_connect);
 		lbm_add_extension("f-connect-nand", ext_f_connect_nand);
-#ifdef HW_INTERNAL_FS
-		lbm_add_extension("f-connect-storage", ext_f_connect_storage);
-		lbm_add_extension("f-storage-info", ext_f_storage_info);
-#endif
+		if (esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "storage")) {
+			lbm_add_extension("f-connect-storage", ext_f_connect_storage);
+			lbm_add_extension("f-storage-info", ext_f_storage_info);
+		}
 		lbm_add_extension("f-disconnect", ext_f_disconnect);
 		lbm_add_extension("f-open", ext_f_open);
 		lbm_add_extension("f-close", ext_f_close);
