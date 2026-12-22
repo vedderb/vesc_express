@@ -31,10 +31,13 @@
 #include "hal/twaifd_ll.h"
 #define CAN_LL_SET_INTRS(id, mask)	twaifd_ll_enable_intr(TWAIFD_LL_GET_HW(id), mask)
 #define CAN_LL_INTR_BEI				TWAIFD_LL_INTR_BUS_ERR
+#define CAN_LL_RX_OVERRUN(id)		false
 #else
 #include "hal/twai_ll.h"
 #define CAN_LL_SET_INTRS(id, mask)	twai_ll_set_enabled_intrs(TWAI_LL_GET_HW(id), mask)
 #define CAN_LL_INTR_BEI				TWAI_LL_INTR_BEI
+#define CAN_LL_RX_OVERRUN(id)		(twai_ll_get_rx_msg_count(TWAI_LL_GET_HW(id)) > 0 && \
+									(twai_ll_get_status(TWAI_LL_GET_HW(id)) & TWAI_LL_STATUS_MS))
 #endif
 #include "freertos/queue.h"
 #include "comm_can.h"
@@ -102,6 +105,7 @@ typedef struct {
 	volatile TickType_t recover_tick;
 	volatile bool recover_pending;
 	volatile int recovery_cnt;
+	volatile can_drop_cnt drop_cnt;
 	int ctrl_id;
 	volatile bool bei_off;
 	volatile TickType_t bei_off_tick;
@@ -663,6 +667,13 @@ static bool IRAM_ATTR can_rx_done(twai_node_handle_t node, const twai_rx_done_ev
 	can_message_t msg = {0};
 	twai_frame_t frame = {.buffer = msg.data, .buffer_len = sizeof(msg.data)};
 	BaseType_t wake = pdFALSE;
+
+	// The driver discards the frames that the FIFO had no room for without
+	// reporting them. They come after the last frame that did fit.
+	if (state->ctrl_id >= 0 && CAN_LL_RX_OVERRUN(state->ctrl_id)) {
+		state->drop_cnt.rx_fifo++;
+	}
+
 	if (twai_node_receive_from_isr(node, &frame) == ESP_OK && !frame.header.rtr && !frame.header.fdf
 		&& frame.header.dlc <= 8) {
 		msg.identifier = frame.header.id;
@@ -670,6 +681,8 @@ static bool IRAM_ATTR can_rx_done(twai_node_handle_t node, const twai_rx_done_ev
 		msg.extd = frame.header.ide;
 		if (xQueueSendFromISR(state->rx_queue, &msg, &wake) == pdTRUE) {
 			xSemaphoreGiveFromISR(proc_sem, &wake);
+		} else {
+			state->drop_cnt.rx_queue++;
 		}
 	}
 	return wake == pdTRUE;
@@ -848,7 +861,11 @@ static void can_transmit(can_state_t *state, uint32_t id, const uint8_t *data, u
 
 	xSemaphoreTake(state->send_mutex, portMAX_DELAY);
 	can_tx_message_t *msg;
-	if (state->node && !state->recover_pending && xQueueReceive(state->tx_free, &msg, timeout) == pdTRUE) {
+	if (!state->node || state->recover_pending) {
+		xSemaphoreGive(state->send_mutex);
+		return;
+	}
+	if (xQueueReceive(state->tx_free, &msg, timeout) == pdTRUE) {
 		len = len > 8 ? 8 : len;
 		msg->frame = (twai_frame_t){
 			.header = {.id = id, .dlc = len, .ide = ext},
@@ -858,7 +875,10 @@ static void can_transmit(can_state_t *state, uint32_t id, const uint8_t *data, u
 		memcpy(msg->data, data, len);
 		if (twai_node_transmit(state->node, &msg->frame, 0) != ESP_OK) {
 			xQueueSend(state->tx_free, &msg, 0);
+			state->drop_cnt.tx++;
 		}
+	} else {
+		state->drop_cnt.tx++;
 	}
 	xSemaphoreGive(state->send_mutex);
 }
@@ -1139,6 +1159,10 @@ void comm_can_stop(void) {
 
 int comm_can_get_rx_recovery_cnt(void) {
 	return can_state.recovery_cnt;
+}
+
+can_drop_cnt comm_can_get_drop_cnt(void) {
+	return can_state.drop_cnt;
 }
 
 /**
@@ -1713,6 +1737,10 @@ bool comm_can2_is_running(void) {
 
 int comm_can2_get_rx_recovery_cnt(void) {
 	return can2_state.recovery_cnt;
+}
+
+can_drop_cnt comm_can2_get_drop_cnt(void) {
+	return can2_state.drop_cnt;
 }
 
 void comm_can2_transmit_eid(uint32_t id, const uint8_t *data, uint8_t len) {

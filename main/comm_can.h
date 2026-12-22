@@ -24,10 +24,17 @@
 
 #define CAN_STATUS_MSGS_TO_STORE	10
 
+typedef struct {
+	int rx_fifo;
+	int rx_queue;
+	int tx;
+} can_drop_cnt;
+
 // Functions
 void comm_can_start(int pin_tx, int pin_rx);
 void comm_can_stop(void);
 int comm_can_get_rx_recovery_cnt(void);
+can_drop_cnt comm_can_get_drop_cnt(void);
 void comm_can_fwd_frames(void (*send)(unsigned char *data, unsigned int len));
 void comm_can_use_vesc_decoder(bool use_vesc_dec);
 CAN_BAUD comm_can_kbits_to_baud(int kbits);
@@ -86,6 +93,7 @@ void comm_can2_stop(void);
 void comm_can2_use_vesc_decoder(bool use);
 bool comm_can2_is_running(void);
 int  comm_can2_get_rx_recovery_cnt(void);
+can_drop_cnt comm_can2_get_drop_cnt(void);
 void comm_can2_transmit_eid(uint32_t id, const uint8_t *data, uint8_t len);
 void comm_can2_transmit_sid(uint32_t id, const uint8_t *data, uint8_t len);
 void comm_can2_send_buffer(uint8_t controller_id, uint8_t *data, unsigned int len, uint8_t send_type);
