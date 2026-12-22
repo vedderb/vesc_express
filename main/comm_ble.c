@@ -135,8 +135,8 @@ static void start_advertising(void) {
 	struct ble_gap_adv_params ble_adv_params = {
 		.conn_mode = BLE_GAP_CONN_MODE_UND,
 		.disc_mode = BLE_GAP_DISC_MODE_GEN,
-		.itvl_min = 0x20,
-		.itvl_max = 0x40,
+		.itvl_min = BLE_GAP_ADV_ITVL_MS(100),
+		.itvl_max = BLE_GAP_ADV_ITVL_MS(150),
 	};
 	int res = comm_ble_host_advertise(&ble_adv_params, adv_data, sizeof(adv_data), scan_rsp_data, len + 2);
 	if (res != 0) {
