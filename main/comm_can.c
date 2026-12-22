@@ -70,6 +70,11 @@ static psw_status psw_stat[CAN_STATUS_MSGS_TO_STORE];
 #define TXBUF_LEN 21
 #define CAN_BEI_REARM_MS			10
 
+#define TX_TIMEOUT_MS				5
+// A lost fragment loses the whole packet, and a long packet from another
+// device can keep the bus busy for more than 20 ms at 500k.
+#define TX_TIMEOUT_FRAGMENT_MS		30
+
 // How long received frames are forwarded after it was asked for
 #define FWD_TIMEOUT_MS				3000
 
@@ -837,9 +842,13 @@ static void can_transmit(can_state_t *state, uint32_t id, const uint8_t *data, u
 	if (!state->send_mutex) {
 		return;
 	}
+	uint32_t cmd = id >> 8;
+	bool is_fragment = ext && cmd >= CAN_PACKET_FILL_RX_BUFFER && cmd <= CAN_PACKET_PROCESS_RX_BUFFER;
+	TickType_t timeout = pdMS_TO_TICKS(is_fragment ? TX_TIMEOUT_FRAGMENT_MS : TX_TIMEOUT_MS);
+
 	xSemaphoreTake(state->send_mutex, portMAX_DELAY);
 	can_tx_message_t *msg;
-	if (state->node && !state->recover_pending && xQueueReceive(state->tx_free, &msg, pdMS_TO_TICKS(5)) == pdTRUE) {
+	if (state->node && !state->recover_pending && xQueueReceive(state->tx_free, &msg, timeout) == pdTRUE) {
 		len = len > 8 ? 8 : len;
 		msg->frame = (twai_frame_t){
 			.header = {.id = id, .dlc = len, .ide = ext},
