@@ -22,6 +22,7 @@
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "soc/gpio_struct.h"
+#include "soc/soc_caps.h"
 #include "soc/gpio_reg.h"
 
 #include "disp_st7789.h"
@@ -47,7 +48,7 @@ static int m_pin_dc    = -1;
 #endif
 
 // GPIO 32 and up are in the second output bank (out1_*)
-#if CONFIG_IDF_TARGET_ESP32S31 || CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S3
+#if SOC_GPIO_PIN_COUNT > 32
 #define COMMAND() (m_pin_dc < 32 ? \
     (DISP_REG_CLR = 1U << m_pin_dc) : \
     (GPIO.out1_w1tc.val = 1U << (m_pin_dc - 32)))

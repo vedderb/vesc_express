@@ -22,6 +22,7 @@
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "soc/gpio_struct.h"
+#include "soc/soc_caps.h"
 #include "soc/gpio_reg.h"
 
 #include "disp_ili9488.h"
@@ -47,7 +48,8 @@ static int m_pin_dc    = -1;
 	#error "Unsupported target"
 #endif
 
-#if CONFIG_IDF_TARGET_ESP32S31
+// GPIO 32 and up are in the second output bank (out1_*)
+#if SOC_GPIO_PIN_COUNT > 32
 #define COMMAND() (m_pin_dc < 32 ? \
     (DISP_REG_CLR = 1U << m_pin_dc) : \
     (GPIO.out1_w1tc.val = 1U << (m_pin_dc - 32)))
