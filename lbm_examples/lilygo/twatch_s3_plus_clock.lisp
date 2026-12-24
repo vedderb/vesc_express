@@ -20,7 +20,8 @@
 ; The watch also powers off by itself after on-time seconds in the clock
 ; view. A short press boots it again.
 ;
-; From the REPL: (rtc-set-utc 2026 12 20 13 30 0) or (tz-set 60).
+; From the REPL: (set-time 2026 12 20 14 30 0) sets local time,
+; (rtc-set-utc 2026 12 20 13 30 0) sets UTC, (tz-set 60) sets the UTC offset.
 ;
 ; NOTE: Untested on hardware. The PMU button bits (0x49 bits 2 and 3) are
 ; from memory of XPowersLib; check them against the AXP2101 datasheet.
@@ -39,14 +40,30 @@
 ; ST7789 240x240: SD0=13 CLK=18 CS=12 RST=none DC=38, 40 MHz
 (disp-load-st7789 13 18 12 -1 38 40)
 (disp-reset)
-(ext-disp-orientation 0)
+; Rotated 180 degrees for how the panel is mounted. The panel shows 240 of the
+; controller's 320 rows, which after the flip are rows 80..319, hence disp-y.
+(ext-disp-orientation 2)
+(def disp-y 80)
 (gpio-write 45 1) ; Backlight on
 
-(def img (img-buffer 'indexed4 240 240))
-(def colors '(0x000000 0xffffff 0x00b4ff 0xff4040))
+(def img (img-buffer 'indexed16 240 240))
+(def colors '(0x000000 0xffffff 0x00e5ff 0xff4040
+        0x0b0221    ; 4  sky
+        0x1a0033    ; 5  floor
+        0xff2bd6    ; 6  grid, near
+        0x7a1a8c    ; 7  unused
+        0xff6ec7    ; 8  unused
+        0xffe14d    ; 9  sun, top band
+        0xffa53d    ; 10
+        0xff5e62    ; 11
+        0xe8338f    ; 12 sun, bottom band
+        0x3d0f5c))  ; 13 unused
 (def c-text 1)
 (def c-dim 2)
 (def c-hi 3)
+(def c-sky 4)
+(def c-floor 5)
+(def c-grid 6)
 
 ; ---------- Calendar helpers (minutes since 1970, fits in 28 bits) ----------
 
@@ -136,6 +153,14 @@
 (defun local-to-utc (tm)
     (from-minutes (- (to-minutes tm) tz) (ix tm 5)))
 
+; Set the RTC from local time, using the current UTC offset (tz).
+; (set-time 2026 12 24 15 30 0)
+(defun set-time (year month day hour min sec) {
+        (var u (local-to-utc (list year month day hour min sec)))
+        (setq gps-synced nil)
+        (rtc-set-utc (ix u 0) (ix u 1) (ix u 2) (ix u 3) (ix u 4) (ix u 5))
+})
+
 ; ---------- GPS time sync ----------
 
 (def gps-synced nil)
@@ -173,31 +198,94 @@
 
 (defun two (n) (str-from-n n "%02d"))
 
+; Centred text in the 16 px wide font
+(defun text-c (y color bg s)
+    (img-text img (/ (- 240 (* 16 (str-len s))) 2) y color bg font s))
+
 (defun draw-battery () {
         (var pct (pmu-bat-pct))
         (if (>= pct 0)
-            (img-text img 8 206 c-dim 0 font
+            (img-text img 8 208 c-dim c-floor font
                 (str-join (list (str-from-n pct "%d%% ") (str-from-n (pmu-bat-v) "%.2fV"))))
-            (img-text img 8 206 c-dim 0 font "No battery"))
+            (img-text img 8 208 c-dim c-floor font "No battery"))
+})
+
+; ---------- Synthwave scene ----------
+; A striped sun on the horizon and a floor grid: the vertical lines converge
+; on the horizon, the horizontal ones scroll toward the viewer.
+
+(def hz-y 140)        ; Horizon row
+(def cx 120)          ; Vanishing point column
+(def sun-r 46)
+(def grid-speed 1.2)  ; Horizontal grid lines passing per second
+(def grid-far-z 7.0)  ; Farthest depth drawn: beyond it lines pile up at the horizon
+; The grid's far edge, where the sun sits and the floor starts
+(def sun-y (+ hz-y (to-i (/ 100.0 grid-far-z))))
+(def anim-t0 (systime))
+
+(defun frac (x) (- x (to-i x)))
+
+; Half-width of the sun at each row above the horizon
+(def sun-w (bufcreate (+ sun-r 1)))
+(loopfor i 0 (<= i sun-r) (+ i 1)
+    (bufset-u8 sun-w i (to-i (sqrt (- (* sun-r sun-r) (* i i))))))
+
+; p is the animation phase, 0..1
+(defun draw-sun (p) {
+        (var shift (to-i (* p 8)))
+        (loopfor dy 1 (<= dy sun-r) (+ dy 1) {
+                ; Gaps get wider toward the horizon and drift downwards
+                (var gap (if (< dy 34) (/ (- 34 dy) 6) 0))
+                (if (>= (mod (+ dy shift) 8) gap) {
+                        (var w (bufget-u8 sun-w dy))
+                        (img-line img (- cx w) (- sun-y dy) (+ cx w) (- sun-y dy)
+                            (cond ((> dy 34) 9) ((> dy 23) 10) ((> dy 12) 11) (t 12)))
+                    })
+            })
+})
+
+(defun draw-grid (p) {
+        (img-rectangle img 0 sun-y 240 (- 240 sun-y) c-floor '(filled))
+        ; Horizontal lines at depth z land on row hz-y + 100 / z
+        (var top 239) ; Row of the farthest line drawn this frame
+        (loopfor k 0 (< k 12) (+ k 1) {
+                (var z (* 0.7 (- (+ k 1) p)))
+                (if (> z 0.0) {
+                        (var y (+ hz-y (to-i (/ 100.0 z))))
+                        (if (and (< y 240) (< z grid-far-z)) {
+                                (img-line img 0 y 239 y c-grid)
+                                (if (< y top) (setq top y))
+                            })
+                    })
+            })
+        ; Vertical lines run from x = cx + 3i at the horizon to cx + 34i at the
+        ; bottom, but only the part below the farthest horizontal line is drawn
+        (loopfor i -9 (<= i 9) (+ i 1)
+            (img-line img
+                (+ cx (* i 3) (/ (* i 31 (- top hz-y)) (- 239 hz-y))) top
+                (+ cx (* i 34)) 239 c-grid))
 })
 
 (defun draw-clock (tm) {
-        (img-clear img)
+        (var p (frac (* (secs-since anim-t0) grid-speed)))
+        (img-clear img c-sky)
+        (draw-sun p)
+        (draw-grid p)
         (if tm
             {
-                (img-text img 56 70 c-text 0 font
+                (text-c 8 c-text c-sky
                     (str-join (list (two (ix tm 3)) ":" (two (ix tm 4)) ":" (two (ix tm 5)))))
-                (img-text img 40 110 c-dim 0 font
+                (text-c 38 c-dim c-sky
                     (str-join (list (str-from-n (ix tm 0) "%d") "-" (two (ix tm 1)) "-" (two (ix tm 2)))))
-                (img-text img 64 150 c-dim 0 font (tz-str tz))
+                (text-c 66 c-dim c-sky (tz-str tz))
             }
             {
-                (img-text img 16 80 c-hi 0 font "Clock not set")
-                (img-text img 32 120 c-dim 0 font "Hold to set")
+                (text-c 16 c-hi c-sky "Clock not set")
+                (text-c 50 c-dim c-sky "Hold to set")
             })
-        (if gps-synced (img-text img 184 8 c-dim 0 font "GPS"))
+        (if gps-synced (img-text img 184 208 c-dim c-floor font "GPS"))
         (draw-battery)
-        (disp-render img 0 0 colors)
+        (disp-render img 0 disp-y colors)
 })
 
 ; Set mode state: edit holds local (y mo d h mi), field is 0..5
@@ -222,7 +310,7 @@
         (img-text img 40 160 c-dim 0 font ":")
         (img-text img 56 160 (field-color 5) 0 font (two (ix edit 4)))
         (img-text img 8 206 c-dim 0 font "Tap +1 Hold >")
-        (disp-render img 0 0 colors)
+        (disp-render img 0 disp-y colors)
 })
 
 ; ---------- Set mode logic ----------
@@ -266,7 +354,7 @@
 
 (defun power-off () {
         (img-clear img)
-        (disp-render img 0 0 colors)
+        (disp-render img 0 disp-y colors)
         ; Fails with USB connected, as the PMU stays on. Keep running then.
         (trap (twatch-power-off))
         (gpio-write 45 1)
@@ -300,5 +388,5 @@
                 (if (eq mode 'set) (draw-set))
             })
 
-        (sleep 0.1)
+        (sleep 0.04) ; About 20 fps for the grid animation
 })
