@@ -27,23 +27,30 @@
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "soc/gpio_reg.h"
+#include "soc/soc_caps.h"
 #include "conf_general.h"
 
 #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S3
-	#define SET_CS() 		(GPIO.out_w1ts = 1 << m_pin_cs)
-	#define CLEAR_CS()		(GPIO.out_w1tc = 1 << m_pin_cs)
-#elif CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32P4
-	#define SET_CS() 		(GPIO.out_w1ts.val = 1 << m_pin_cs)
-	#define CLEAR_CS()		(GPIO.out_w1tc.val = 1 << m_pin_cs)
-#elif CONFIG_IDF_TARGET_ESP32S31
-	#define SET_CS() (m_pin_cs < 32 ? \
-		(GPIO.out_w1ts.val = 1U << m_pin_cs) : \
-		(GPIO.out1_w1ts.val = 1U << (m_pin_cs - 32)))
-	#define CLEAR_CS() (m_pin_cs < 32 ? \
-		(GPIO.out_w1tc.val = 1U << m_pin_cs) : \
-		(GPIO.out1_w1tc.val = 1U << (m_pin_cs - 32)))
+	#define GPIO_OUT_SET		GPIO.out_w1ts
+	#define GPIO_OUT_CLR		GPIO.out_w1tc
+#elif CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
+	#define GPIO_OUT_SET		GPIO.out_w1ts.val
+	#define GPIO_OUT_CLR		GPIO.out_w1tc.val
 #else
 	#error "Unsupported target"
+#endif
+
+// GPIO 32 and up are in the second output bank (out1_*)
+#if SOC_GPIO_PIN_COUNT > 32
+	#define SET_CS() (m_pin_cs < 32 ? \
+		(GPIO_OUT_SET = 1U << m_pin_cs) : \
+		(GPIO.out1_w1ts.val = 1U << (m_pin_cs - 32)))
+	#define CLEAR_CS() (m_pin_cs < 32 ? \
+		(GPIO_OUT_CLR = 1U << m_pin_cs) : \
+		(GPIO.out1_w1tc.val = 1U << (m_pin_cs - 32)))
+#else
+	#define SET_CS() 		(GPIO_OUT_SET = 1U << m_pin_cs)
+	#define CLEAR_CS()		(GPIO_OUT_CLR = 1U << m_pin_cs)
 #endif
 
 // Stream buffer for triple buffering

@@ -137,6 +137,7 @@ set(COMPONENT_ADD_INCLUDEDIRS
 "hwconf/vesc/vbms_inf_sat"
 "hwconf/vesc/vbms_inf_mas"
 "hwconf/seeed"
+"hwconf/lilygo"
 
 "lispBM"
 "lispBM/include"
