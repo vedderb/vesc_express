@@ -52,8 +52,8 @@ typedef struct {
 	int8_t precision;
 	bool is_relative;
 	bool is_timestamp;
-	double value;
 	bool updated;
+	double value;
 } log_header;
 
 #define LOG_MAX_FIELDS		120
@@ -74,28 +74,30 @@ static bool m_storage_mounted = false;
 
 static volatile log_header m_headers[LOG_MAX_FIELDS];
 
-static log_header m_header_ts;
-static log_header m_header_ts_gnss;
-static log_header m_header_lat;
-static log_header m_header_lon;
-static log_header m_header_alt;
-static log_header m_header_hacc;
-static log_header m_header_hvel;
-
 static volatile int m_field_num = 0;
+static volatile bool m_start = false;
 static volatile float m_rate_hz = 10.0;
 static volatile bool m_append_time = false;
 static volatile bool m_append_gnss = false;
 static volatile bool m_append_gnss_time = false;
 
-static void print_header(log_header *h, FILE *file) {
-	fprintf(file, "%s:%s:%s:%d:%d:%d",
-			h->key, h->name, h->unit,
-			h->precision, h->is_relative, h->is_timestamp);
+static int m_column = 0;
+
+static void put_value(FILE *f, int precision, double value, bool updated) {
+	if (m_column++) {
+		fputc(';', f);
+	}
+	if (updated) {
+		fprintf(f, "%.*f", precision, value);
+	}
 }
 
 static void log_task(void *arg) {
 	FILE *f_log = 0;
+	int fields = 0;
+	bool append_time = false;
+	bool append_gnss = false;
+	bool append_gnss_time = false;
 	int gga_cnt_last = 0;
 	int rmc_cnt_last = 0;
 	int64_t ms_last = utils_ms_tot();
@@ -125,6 +127,12 @@ static void log_task(void *arg) {
 		if (s->rmc_cnt != rmc_cnt_last) {
 			rmc_updated = true;
 			rmc_cnt_last = s->rmc_cnt;
+		}
+
+		// Also when it was started again since the last sample
+		if (f_log && (m_field_num <= 0 || m_start)) {
+			fclose(f_log);
+			f_log = 0;
 		}
 
 		if (m_field_num > 0 && !f_log) {
@@ -160,6 +168,12 @@ static void log_task(void *arg) {
 				}
 				closedir(dir);
 
+				m_start = false;
+				fields = m_field_num;
+				append_time = m_append_time;
+				append_gnss = m_append_gnss;
+				append_gnss_time = m_append_gnss_time;
+
 				if (date_valid) {
 					sprintf(
 						path,
@@ -181,118 +195,53 @@ static void log_task(void *arg) {
 				gga_updated = true;
 				rmc_updated = true;
 
-				for (int i = 0;i < m_field_num;i++) {
-					print_header((log_header*)&m_headers[i], f_log);
-					if (i == (m_field_num - 1)) {
-						if (m_append_time || m_append_gnss_time || m_append_gnss) {
-							fprintf(f_log, ";");
-						}
-
-						if (m_append_time) {
-							print_header(&m_header_ts, f_log);
-							if (m_append_gnss_time || m_append_gnss) {
-								fprintf(f_log, ";");
-							}
-						}
-
-						if (m_append_gnss_time) {
-							print_header(&m_header_ts_gnss, f_log);
-							if (m_append_gnss) {
-								fprintf(f_log, ";");
-							}
-						}
-
-						if (m_append_gnss) {
-							print_header(&m_header_lat, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_lon, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_alt, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_hacc, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_hvel, f_log);
-						}
-
-						fprintf(f_log, "\n");
-					} else {
-						fprintf(f_log, ";");
-					}
+				for (int i = 0;i < fields;i++) {
+					log_header *h = (log_header*)&m_headers[i];
+					fprintf(f_log, "%s%s:%s:%s:%d:%d:%d", i ? ";" : "",
+							h->key, h->name, h->unit,
+							h->precision, h->is_relative, h->is_timestamp);
 				}
+				if (append_time) {
+					fputs(";t_day:Time:s:3:0:1", f_log);
+				}
+				if (append_gnss_time) {
+					fputs(";t_day_pos:Time GNSS:s:3:0:1", f_log);
+				}
+				if (append_gnss) {
+					fputs(";gnss_lat:Latitude:deg:7:0:0;gnss_lon:Longitude:deg:7:0:0"
+							";gnss_alt:Altitude:m:2:0:0;gnss_h_acc:H. Accuracy GNSS:m:2:0:0"
+							";gnss_h_vel:H. Speed GNSS:km/h:2:0:0", f_log);
+				}
+				fputc('\n', f_log);
 			}
-		}
-
-		if (m_field_num <= 0 && f_log) {
-			fclose(f_log);
-			f_log = 0;
 		}
 
 		if (f_log) {
-			for (int i = 0;i < m_field_num;i++) {
+			m_column = 0;
+			for (int i = 0;i < fields;i++) {
 				log_header *h = (log_header*)&m_headers[i];
-				if (h->updated) {
-					fprintf(f_log, "%.*f", h->precision, h->value);
-					h->updated = false;
-				}
-				if (i == (m_field_num - 1)) {
-					if (m_append_time || m_append_gnss_time || m_append_gnss) {
-						fprintf(f_log, ";");
-					}
-
-					if (m_append_time) {
-						fprintf(f_log, "%.3f", (float)utils_ms_today() / 1000.0);
-						if (m_append_gnss_time || m_append_gnss) {
-							fprintf(f_log, ";");
-						}
-					}
-
-					if (m_append_gnss_time) {
-						if (gga_updated) {
-							fprintf(f_log, "%.3f", (float)s->gga.ms_today / 1000.0);
-						}
-						if (m_append_gnss) {
-							fprintf(f_log, ";");
-						}
-					}
-
-					if (m_append_gnss) {
-						if (gga_updated) {
-							fprintf(f_log, "%.8f", s->gga.lat);
-						}
-						fprintf(f_log, ";");
-
-						if (gga_updated) {
-							fprintf(f_log, "%.8f", s->gga.lon);
-						}
-						fprintf(f_log, ";");
-
-						if (gga_updated) {
-							fprintf(f_log, "%.2f", s->gga.height);
-						}
-						fprintf(f_log, ";");
-
-						if (gga_updated) {
-							fprintf(f_log, "%.2f", s->gga.h_dop * 4.0);
-						}
-						fprintf(f_log, ";");
-
-						if (rmc_updated) {
-							fprintf(f_log, "%.2f", s->rmc.speed * 3.6);
-						}
-					}
-
-					fprintf(f_log, "\n");
-				} else {
-					fprintf(f_log, ";");
-				}
+				bool updated = h->updated;
+				h->updated = false;
+				put_value(f_log, h->precision, h->value, updated);
 			}
+			if (append_time) {
+				put_value(f_log, 3, (float)utils_ms_today() / 1000.0, true);
+			}
+			if (append_gnss_time) {
+				put_value(f_log, 3, (float)s->gga.ms_today / 1000.0, gga_updated);
+			}
+			if (append_gnss) {
+				put_value(f_log, 8, s->gga.lat, gga_updated);
+				put_value(f_log, 8, s->gga.lon, gga_updated);
+				put_value(f_log, 2, s->gga.height, gga_updated);
+				put_value(f_log, 2, s->gga.h_dop * 4.0, gga_updated);
+				put_value(f_log, 2, s->rmc.speed * 3.6, rmc_updated);
+			}
+			fputc('\n', f_log);
 
 			if (UTILS_AGE_S(tick_last_fsync) > 2.0) {
 				tick_last_fsync = xTaskGetTickCount();
+				fflush(f_log);
 				fsync(fileno(f_log));
 			}
 		}
@@ -516,70 +465,6 @@ bool log_init(void) {
 		m_headers[i].updated = false;
 	}
 
-	// Special headers
-	strcpy(m_header_ts.key, "t_day");
-	strcpy(m_header_ts.name, "Time");
-	strcpy(m_header_ts.unit, "s");
-	m_header_ts.precision = 3;
-	m_header_ts.is_relative = false;
-	m_header_ts.is_timestamp = true;
-	m_header_ts.value = 0.0;
-	m_header_ts.updated = false;
-
-	strcpy(m_header_ts_gnss.key, "t_day_pos");
-	strcpy(m_header_ts_gnss.name, "Time GNSS");
-	strcpy(m_header_ts_gnss.unit, "s");
-	m_header_ts_gnss.precision = 3;
-	m_header_ts_gnss.is_relative = false;
-	m_header_ts_gnss.is_timestamp = true;
-	m_header_ts_gnss.value = 0.0;
-	m_header_ts_gnss.updated = false;
-
-	strcpy(m_header_lat.key, "gnss_lat");
-	strcpy(m_header_lat.name, "Latitude");
-	strcpy(m_header_lat.unit, "deg");
-	m_header_lat.precision = 7;
-	m_header_lat.is_relative = false;
-	m_header_lat.is_timestamp = false;
-	m_header_lat.value = 0.0;
-	m_header_lat.updated = false;
-
-	strcpy(m_header_lon.key, "gnss_lon");
-	strcpy(m_header_lon.name, "Longitude");
-	strcpy(m_header_lon.unit, "deg");
-	m_header_lon.precision = 7;
-	m_header_lon.is_relative = false;
-	m_header_lon.is_timestamp = false;
-	m_header_lon.value = 0.0;
-	m_header_lon.updated = false;
-
-	strcpy(m_header_alt.key, "gnss_alt");
-	strcpy(m_header_alt.name, "Altitude");
-	strcpy(m_header_alt.unit, "m");
-	m_header_alt.precision = 2;
-	m_header_alt.is_relative = false;
-	m_header_alt.is_timestamp = false;
-	m_header_alt.value = 0.0;
-	m_header_alt.updated = false;
-
-	strcpy(m_header_hacc.key, "gnss_h_acc");
-	strcpy(m_header_hacc.name, "H. Accuracy GNSS");
-	strcpy(m_header_hacc.unit, "m");
-	m_header_hacc.precision = 2;
-	m_header_hacc.is_relative = false;
-	m_header_hacc.is_timestamp = false;
-	m_header_hacc.value = 0.0;
-	m_header_hacc.updated = false;
-
-	strcpy(m_header_hvel.key, "gnss_h_vel");
-	strcpy(m_header_hvel.name, "H. Speed GNSS");
-	strcpy(m_header_hvel.unit, "km/h");
-	m_header_hvel.precision = 2;
-	m_header_hvel.is_relative = false;
-	m_header_hvel.is_timestamp = false;
-	m_header_hvel.value = 0.0;
-	m_header_hvel.updated = false;
-
 	xTaskCreatePinnedToCore(log_task, "log", 3072, NULL, 8, NULL, tskNO_AFFINITY);
 
 	return true;
@@ -601,11 +486,13 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 		mkdir(path, 0775);
 
 		int32_t ind = 0;
-		m_field_num = buffer_get_int16(data, &ind);
+		int field_num = buffer_get_int16(data, &ind);
 		m_rate_hz = buffer_get_float32_auto(data, &ind);
 		m_append_time = data[ind++];
 		m_append_gnss = data[ind++];
 		m_append_gnss_time = data[ind++];
+		m_start = true;
+		m_field_num = MIN(field_num, LOG_MAX_FIELDS); // Starts the log
 	} break;
 
 	case COMM_LOG_STOP: {
