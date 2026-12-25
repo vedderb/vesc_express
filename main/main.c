@@ -177,7 +177,6 @@ void app_main(void) {
 	#endif
 
 	nmea_init();
-	log_init();
 #ifdef HW_SDMMC_SLOT
 	log_mount_card_sdmmc(HW_SDMMC_SLOT, HW_SDMMC_WIDTH, SDMMC_FREQ_DEFAULT);
 #elif defined(SD_PIN_MOSI)

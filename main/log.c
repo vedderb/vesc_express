@@ -18,6 +18,7 @@
  */
 
 #include "log.h"
+#include "commands.h"
 #include "conf_general.h"
 #include "nmea.h"
 
@@ -72,7 +73,8 @@ static spi_nand_flash_device_t *nand_flash_device_handle = 0;
 static bool m_storage_mounted = false;
 #endif
 
-static volatile log_header m_headers[LOG_MAX_FIELDS];
+static log_header * volatile m_headers[LOG_MAX_FIELDS] = {0};
+static bool m_task_running = false;
 
 static volatile int m_field_num = 0;
 static volatile bool m_start = false;
@@ -196,7 +198,7 @@ static void log_task(void *arg) {
 				rmc_updated = true;
 
 				for (int i = 0;i < fields;i++) {
-					log_header *h = (log_header*)&m_headers[i];
+					log_header *h = m_headers[i];
 					fprintf(f_log, "%s%s:%s:%s:%d:%d:%d", i ? ";" : "",
 							h->key, h->name, h->unit,
 							h->precision, h->is_relative, h->is_timestamp);
@@ -219,7 +221,7 @@ static void log_task(void *arg) {
 		if (f_log) {
 			m_column = 0;
 			for (int i = 0;i < fields;i++) {
-				log_header *h = (log_header*)&m_headers[i];
+				log_header *h = m_headers[i];
 				bool updated = h->updated;
 				h->updated = false;
 				put_value(f_log, h->precision, h->value, updated);
@@ -453,21 +455,18 @@ esp_err_t log_storage_info(size_t *total, size_t *used) {
 }
 #endif
 
-bool log_init(void) {
-	for (int i = 0;i < LOG_MAX_FIELDS;i++) {
-		sprintf((char*)m_headers[i].key, "key_h%d", i);
-		sprintf((char*)m_headers[i].name, "name_h%d", i);
-		strcpy((char*)m_headers[i].unit, "");
-		m_headers[i].precision = 2;
-		m_headers[i].is_relative = false;
-		m_headers[i].is_timestamp = false;
-		m_headers[i].value = 0.0;
-		m_headers[i].updated = false;
+// Allocated with the first use, 0 when there is no memory
+static log_header *get_header(int i) {
+	if (!m_headers[i]) {
+		log_header *h = calloc(1, sizeof(log_header));
+		if (h) {
+			sprintf(h->key, "key_h%d", i);
+			sprintf(h->name, "name_h%d", i);
+			h->precision = 2;
+		}
+		m_headers[i] = h;
 	}
-
-	xTaskCreatePinnedToCore(log_task, "log", 3072, NULL, 8, NULL, tskNO_AFFINITY);
-
-	return true;
+	return m_headers[i];
 }
 
 void log_process_packet(unsigned char *data, unsigned int len) {
@@ -491,8 +490,21 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 		m_append_time = data[ind++];
 		m_append_gnss = data[ind++];
 		m_append_gnss_time = data[ind++];
+
+		int fields = 0;
+		while (fields < MIN(field_num, LOG_MAX_FIELDS) && get_header(fields)) {
+			fields++;
+		}
+		if (!m_task_running) {
+			m_task_running = xTaskCreatePinnedToCore(log_task, "log", 3072, NULL, 8, NULL, tskNO_AFFINITY) == pdPASS;
+		}
+		if (!m_task_running || fields < field_num) {
+			commands_printf("Not enough memory for the log, or too many fields");
+			break;
+		}
+
 		m_start = true;
-		m_field_num = MIN(field_num, LOG_MAX_FIELDS); // Starts the log
+		m_field_num = fields; // Starts the log
 	} break;
 
 	case COMM_LOG_STOP: {
@@ -502,40 +514,18 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 	case COMM_LOG_CONFIG_FIELD: {
 		int32_t ind = 0;
 		int field_ind = buffer_get_int16(data, &ind);
-		if (field_ind >= 0 && field_ind < LOG_MAX_FIELDS) {
-			strncpy((char*)m_headers[field_ind].key, (char*)data + ind, sizeof(m_headers[field_ind].key));
-			m_headers[field_ind].key[sizeof(m_headers[field_ind].key) - 1] = '\0';
-			ind += strlen((char*)(data + ind)) + 1;
-
-			strncpy((char*)m_headers[field_ind].name, (char*)data + ind, sizeof(m_headers[field_ind].name));
-			m_headers[field_ind].name[sizeof(m_headers[field_ind].name) - 1] = '\0';
-			ind += strlen((char*)(data + ind)) + 1;
-
-			strncpy((char*)m_headers[field_ind].unit, (char*)data + ind, sizeof(m_headers[field_ind].unit));
-			m_headers[field_ind].unit[sizeof(m_headers[field_ind].unit) - 1] = '\0';
-			ind += strlen((char*)(data + ind)) + 1;
-
-			m_headers[field_ind].precision = data[ind++];
-			m_headers[field_ind].is_relative = data[ind++];
-			m_headers[field_ind].is_timestamp = data[ind++];
+		log_header *h = field_ind >= 0 && field_ind < LOG_MAX_FIELDS ? get_header(field_ind) : 0;
+		if (h) {
+			ind += strlcpy(h->key, (char*)data + ind, sizeof(h->key)) + 1;
+			ind += strlcpy(h->name, (char*)data + ind, sizeof(h->name)) + 1;
+			ind += strlcpy(h->unit, (char*)data + ind, sizeof(h->unit)) + 1;
+			h->precision = data[ind++];
+			h->is_relative = data[ind++];
+			h->is_timestamp = data[ind++];
 		}
 	} break;
 
-	case COMM_LOG_DATA_F32: {
-		int32_t ind = 0;
-		int field_ind = buffer_get_int16(data, &ind);
-
-		if (field_ind < 0) {
-			break;
-		}
-
-		while (field_ind < LOG_MAX_FIELDS && ind < len) {
-			m_headers[field_ind].value = buffer_get_float32_auto(data, &ind);
-			m_headers[field_ind].updated = true;
-			field_ind++;
-		}
-	} break;
-
+	case COMM_LOG_DATA_F32:
 	case COMM_LOG_DATA_F64: {
 		int32_t ind = 0;
 		int field_ind = buffer_get_int16(data, &ind);
@@ -545,9 +535,13 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 		}
 
 		while (field_ind < LOG_MAX_FIELDS && ind < len) {
-			m_headers[field_ind].value = buffer_get_float64_auto(data, &ind);
-			m_headers[field_ind].updated = true;
-			field_ind++;
+			double value = packet_id == COMM_LOG_DATA_F64 ?
+					buffer_get_float64_auto(data, &ind) : buffer_get_float32_auto(data, &ind);
+			volatile log_header *h = m_headers[field_ind++];
+			if (h) {
+				h->value = value;
+				h->updated = true;
+			}
 		}
 	} break;
 
