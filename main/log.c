@@ -45,6 +45,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <math.h>
 
 typedef struct {
 	char key[25];
@@ -82,16 +83,168 @@ static volatile float m_rate_hz = 10.0;
 static volatile bool m_append_time = false;
 static volatile bool m_append_gnss = false;
 static volatile bool m_append_gnss_time = false;
+static volatile bool m_binary = false;
 
+// Binary logs (.vesclog) have a line with VLOG1, the duration in s, the distance in m and the energy in Wh, then the
+// header line of the CSV and then the rows, as one stream of bits from an adaptive arithmetic coder. Its state for each
+// file:
+typedef struct {
+	int64_t value; // Last one, in units of the last decimal
+	uint16_t changed[2]; // Probability that it changes, without and with a change of the column before
+	uint16_t negative;
+	uint8_t zeros; // Decimals that were always 0
+	uint8_t bits; // Average size of the changes, times 4
+} log_column;
+
+typedef struct {
+	uint32_t low, high;
+	uint16_t more_rows;
+	uint16_t more_zeros;
+	int64_t start_ms;
+	double start[3]; // Of the totals
+	uint16_t size[16][16]; // By the average size. The first of each row is for the second bit of numbers of that size.
+	log_column columns[];
+} log_encoder;
+
+static log_encoder *m_enc = 0; // 0 for CSV
 static int m_column = 0;
+static bool m_changed = false; // The column before
+
+// Write a bit and adapt p, the probability of a one. A bit that was expected takes less than a bit in the file.
+static void put_bit(FILE *f, uint16_t *p, bool bit) {
+	log_encoder *e = m_enc;
+	uint32_t mid = e->low + (uint32_t)(((uint64_t)(e->high - e->low) * *p) >> 16);
+
+	if (bit) {
+		e->high = mid;
+		*p += (65535 - *p) >> 5;
+	} else {
+		e->low = mid + 1;
+		*p -= *p >> 5;
+	}
+
+	while (((e->low ^ e->high) >> 24) == 0) {
+		fputc(e->high >> 24, f);
+		e->low <<= 8;
+		e->high = e->high << 8 | 255;
+	}
+}
+
+static void put_binary(FILE *f, int precision, double value, bool updated) {
+	static const int16_t units[] = {1, 10, 100, 1000};
+	log_column *c = &m_enc->columns[m_column];
+
+	int64_t scale = 1;
+	for (int i = 0;i < precision;i++) {
+		scale *= 10;
+	}
+	value *= scale;
+
+	// Not when it is nan or too large
+	int64_t diff = 0;
+	if (updated && fabs(value) < 1e18) {
+		diff = (int64_t)(value + (value < 0.0 ? -0.5 : 0.5)) - c->value;
+		c->value += diff;
+	}
+
+	put_bit(f, &c->changed[m_changed], diff != 0);
+	m_changed = diff != 0;
+	if (!m_changed) {
+		return;
+	}
+
+	while (c->zeros > 0) {
+		bool more = diff % units[c->zeros] == 0;
+		put_bit(f, &m_enc->more_zeros, more);
+		if (more) {
+			break;
+		}
+		c->zeros--;
+	}
+
+	put_bit(f, &c->negative, diff < 0);
+	uint64_t x = (uint64_t)llabs(diff) / units[c->zeros];
+	uint16_t *size = m_enc->size[MIN(c->bits / 4, 15)];
+
+	int bits = 1;
+	for (;x >> bits;bits++) {
+		put_bit(f, &size[MIN(bits, 15)], true);
+	}
+	put_bit(f, &size[MIN(bits, 15)], false);
+	c->bits += bits - c->bits / 4;
+
+	// The first bit is always 1
+	for (int i = bits - 2;i >= 0;i--) {
+		uint16_t half = 32768;
+		put_bit(f, i == bits - 2 ? &m_enc->size[MIN(bits, 15)][0] : &half, (x >> i) & 1);
+	}
+}
+
+static void encoder_init(int columns) {
+	m_enc = calloc(1, sizeof(log_encoder) + columns * sizeof(log_column));
+	if (!m_enc) {
+		return;
+	}
+
+	m_enc->high = 0xffffffff;
+	m_enc->start_ms = utils_ms_tot();
+	m_enc->start[0] = m_enc->start[1] = m_enc->start[2] = NAN;
+	m_enc->more_rows = m_enc->more_zeros = 32768;
+	for (int i = 0;i < 16;i++) {
+		for (int j = 0;j < 16;j++) {
+			m_enc->size[i][j] = 32768;
+		}
+	}
+	for (int i = 0;i < columns;i++) {
+		log_column *c = &m_enc->columns[i];
+		c->changed[0] = c->changed[1] = c->negative = 32768;
+		c->zeros = 3;
+		c->bits = 8;
+	}
+}
+
+static void encoder_free(void) {
+	free(m_enc);
+	m_enc = 0;
+}
+
+// Always has the same length and is updated while logging, so that a list of the files can show it
+static void put_totals(FILE *f, int fields) {
+	static const char *keys[] = {"trip_vesc_abs", "cnt_wh", "cnt_wh_chg"};
+	int total[3] = {0};
+
+	for (int i = 0;i < fields;i++) {
+		log_header *h = m_headers[i];
+		for (int j = 0;j < 3;j++) {
+			if (strcmp(h->key, keys[j]) == 0 && !isnan(h->value)) {
+				if (isnan(m_enc->start[j])) {
+					m_enc->start[j] = h->value;
+				}
+				total[j] = h->value - m_enc->start[j];
+			}
+		}
+	}
+
+	char line[30];
+	snprintf(line, sizeof(line), "VLOG1 %7d %7d %7d",
+			(int)((utils_ms_tot() - m_enc->start_ms) / 1000), total[0], total[1] - total[2]);
+	fseek(f, 0, SEEK_SET);
+	fputs(line, f);
+	fseek(f, 0, SEEK_END);
+}
 
 static void put_value(FILE *f, int precision, double value, bool updated) {
-	if (m_column++) {
-		fputc(';', f);
+	if (m_enc) {
+		put_binary(f, precision, value, updated);
+	} else {
+		if (m_column) {
+			fputc(';', f);
+		}
+		if (updated) {
+			fprintf(f, "%.*f", precision, value);
+		}
 	}
-	if (updated) {
-		fprintf(f, "%.*f", precision, value);
-	}
+	m_column++;
 }
 
 static void log_task(void *arg) {
@@ -133,6 +286,13 @@ static void log_task(void *arg) {
 
 		// Also when it was started again since the last sample
 		if (f_log && (m_field_num <= 0 || m_start)) {
+			if (m_enc) {
+				put_bit(f_log, &m_enc->more_rows, false);
+				for (int i = 24;i >= 0;i -= 8) {
+					fputc(m_enc->low >> i, f_log);
+				}
+				encoder_free();
+			}
 			fclose(f_log);
 			f_log = 0;
 		}
@@ -175,21 +335,31 @@ static void log_task(void *arg) {
 				append_time = m_append_time;
 				append_gnss = m_append_gnss;
 				append_gnss_time = m_append_gnss_time;
+				if (m_binary) {
+					encoder_init(fields + append_time + append_gnss_time + append_gnss * 5);
+				}
+				const char *type = m_enc ? "vesclog" : "csv";
 
 				if (date_valid) {
 					sprintf(
 						path,
-						"%slog_can/log_%03d_%02d-%02d-%02d_%02d-%02d-%02d.csv",
+						"%slog_can/log_%03d_%02d-%02d-%02d_%02d-%02d-%02d.%s",
 						file_basepath, highest_index + 1, s->rmc.yy, s->rmc.mo,
-						s->rmc.dd, s->rmc.hh, s->rmc.mm, s->rmc.ss
+						s->rmc.dd, s->rmc.hh, s->rmc.mm, s->rmc.ss, type
 					);
 				} else {
 					sprintf(
-						path, "%slog_can/log_%03d.csv", file_basepath,
-						highest_index + 1
+						path, "%slog_can/log_%03d.%s", file_basepath,
+						highest_index + 1, type
 					);
 				}
 				f_log = fopen(path, "w");
+
+				// Without long file names only the CSV can be created
+				if (!f_log && m_enc) {
+					encoder_free();
+					m_binary = false;
+				}
 			}
 
 			if (f_log) {
@@ -197,6 +367,10 @@ static void log_task(void *arg) {
 				gga_updated = true;
 				rmc_updated = true;
 
+				if (m_enc) {
+					put_totals(f_log, fields);
+					fputc('\n', f_log);
+				}
 				for (int i = 0;i < fields;i++) {
 					log_header *h = m_headers[i];
 					fprintf(f_log, "%s%s:%s:%s:%d:%d:%d", i ? ";" : "",
@@ -218,8 +392,13 @@ static void log_task(void *arg) {
 			}
 		}
 
-		if (f_log) {
+		if (f_log && m_field_num > 0) {
 			m_column = 0;
+			m_changed = false;
+			if (m_enc) {
+				put_bit(f_log, &m_enc->more_rows, true);
+			}
+
 			for (int i = 0;i < fields;i++) {
 				log_header *h = m_headers[i];
 				bool updated = h->updated;
@@ -233,16 +412,22 @@ static void log_task(void *arg) {
 				put_value(f_log, 3, (float)s->gga.ms_today / 1000.0, gga_updated);
 			}
 			if (append_gnss) {
-				put_value(f_log, 8, s->gga.lat, gga_updated);
-				put_value(f_log, 8, s->gga.lon, gga_updated);
+				int precision = m_enc ? 7 : 8; // The header has 7
+				put_value(f_log, precision, s->gga.lat, gga_updated);
+				put_value(f_log, precision, s->gga.lon, gga_updated);
 				put_value(f_log, 2, s->gga.height, gga_updated);
 				put_value(f_log, 2, s->gga.h_dop * 4.0, gga_updated);
 				put_value(f_log, 2, s->rmc.speed * 3.6, rmc_updated);
 			}
-			fputc('\n', f_log);
+			if (!m_enc) {
+				fputc('\n', f_log);
+			}
 
 			if (UTILS_AGE_S(tick_last_fsync) > 2.0) {
 				tick_last_fsync = xTaskGetTickCount();
+				if (m_enc) {
+					put_totals(f_log, fields);
+				}
 				fflush(f_log);
 				fsync(fileno(f_log));
 			}
@@ -490,6 +675,7 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 		m_append_time = data[ind++];
 		m_append_gnss = data[ind++];
 		m_append_gnss_time = data[ind++];
+		m_binary = len > (unsigned int)ind && (data[ind] & 1); // Not sent by older firmware
 
 		int fields = 0;
 		while (fields < MIN(field_num, LOG_MAX_FIELDS) && get_header(fields)) {
@@ -522,6 +708,10 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 			h->precision = data[ind++];
 			h->is_relative = data[ind++];
 			h->is_timestamp = data[ind++];
+
+			// Not the last value of the log before
+			h->value = NAN;
+			h->updated = false;
 		}
 	} break;
 
