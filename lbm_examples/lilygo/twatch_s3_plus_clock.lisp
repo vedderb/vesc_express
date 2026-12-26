@@ -9,6 +9,10 @@
 ;   - The UTC offset is kept in EEPROM slot tz-slot (NVS flash).
 ;   - When the GPS has a fix, the RTC is set from GPS time automatically.
 ;
+; Touch: any touch keeps the watch awake, holding a finger on the clock view
+; speeds up the grid, and in set mode tapping the top half steps the field
+; up and the bottom half steps it down.
+;
 ; Side button (through the PMU):
 ;   Clock view : short press = power off, long press (~1.5 s) = set mode.
 ;   Set mode   : short press = step the highlighted field,
@@ -45,6 +49,14 @@
 (ext-disp-orientation 2)
 (def disp-y 80)
 (gpio-write 45 1) ; Backlight on
+
+; FT6336 touch on its own bus: SDA 39, SCL 40, no reset, INT 16.
+; Fails on firmware without touch-load-ft6x36; the clock then works without touch.
+(def touch-ok (eq (car (trap (touch-load-ft6x36 39 40 -1 16 240 240))) 'exit-ok))
+; The touch panel already matches the display as rotated above (orientation
+; 2), so no flip is needed. Set to t to mirror both touch axes.
+(def touch-flip nil)
+(if (and touch-ok touch-flip) (touch-apply-transforms 0 1 1))
 
 (def img (img-buffer 'indexed16 240 240))
 (def colors '(0x000000 0xffffff 0x00e5ff 0xff4040
@@ -221,7 +233,10 @@
 (def grid-far-z 7.0)  ; Farthest depth drawn: beyond it lines pile up at the horizon
 ; The grid's far edge, where the sun sits and the floor starts
 (def sun-y (+ hz-y (to-i (/ 100.0 grid-far-z))))
-(def anim-t0 (systime))
+(def warp-speed 6.0)  ; Grid speed while a finger is held on the clock view
+(def anim-phase 0.0)
+(def anim-last (systime))
+(def warp nil)        ; Set while the screen is touched in the clock view
 
 (defun frac (x) (- x (to-i x)))
 
@@ -267,7 +282,10 @@
 })
 
 (defun draw-clock (tm) {
-        (var p (frac (* (secs-since anim-t0) grid-speed)))
+        (setq anim-phase (frac (+ anim-phase
+                    (* (secs-since anim-last) (if warp warp-speed grid-speed)))))
+        (setq anim-last (systime))
+        (var p anim-phase)
         (img-clear img c-sky)
         (draw-sun p)
         (draw-grid p)
@@ -309,23 +327,24 @@
         (img-text img 8 160 (field-color 4) 0 font (two (ix edit 3)))
         (img-text img 40 160 c-dim 0 font ":")
         (img-text img 56 160 (field-color 5) 0 font (two (ix edit 4)))
-        (img-text img 8 206 c-dim 0 font "Tap +1 Hold >")
+        (img-text img 8 206 c-dim 0 font (if touch-ok "Top+ Bottom-" "Tap +1 Hold >"))
         (disp-render img 0 disp-y colors)
 })
 
 ; ---------- Set mode logic ----------
 
-(defun wrap (v lo hi) (if (> v hi) lo v))
+(defun wrap (v lo hi) (cond ((> v hi) lo) ((< v lo) hi) (t v)))
 
-(defun step-field () {
+; d is +1 or -1
+(defun step-field (d) {
         (var y (ix edit 0))
         (cond
-            ((= field 0) (setq edit-tz (if (>= edit-tz 840) -720 (+ edit-tz 30))))
-            ((= field 1) (setix edit 0 (wrap (+ y 1) 2025 2099)))
-            ((= field 2) (setix edit 1 (wrap (+ (ix edit 1) 1) 1 12)))
-            ((= field 3) (setix edit 2 (wrap (+ (ix edit 2) 1) 1 (days-in-month y (ix edit 1)))))
-            ((= field 4) (setix edit 3 (wrap (+ (ix edit 3) 1) 0 23)))
-            ((= field 5) (setix edit 4 (wrap (+ (ix edit 4) 1) 0 59))))
+            ((= field 0) (setq edit-tz (wrap (+ edit-tz (* d 30)) -720 840)))
+            ((= field 1) (setix edit 0 (wrap (+ y d) 2025 2099)))
+            ((= field 2) (setix edit 1 (wrap (+ (ix edit 1) d) 1 12)))
+            ((= field 3) (setix edit 2 (wrap (+ (ix edit 2) d) 1 (days-in-month y (ix edit 1)))))
+            ((= field 4) (setix edit 3 (wrap (+ (ix edit 3) d) 0 23)))
+            ((= field 5) (setix edit 4 (wrap (+ (ix edit 4) d) 0 59))))
 })
 
 (defun enter-set () {
@@ -361,11 +380,27 @@
         (setq last-activity (systime))
 })
 
+; ---------- Touch ----------
+
+(def was-touched nil)
+
+; Returns (x y) while the screen is touched, else nil
+(defun touch-point ()
+    (if touch-ok {
+            (var t0 (touch-read))
+            (if t0 (list (ix t0 0) (ix t0 1)) nil)
+        }
+        nil))
+
 ; ---------- Main loop ----------
 
 (loopwhile t {
         (var b (button))
-        (if b (setq last-activity (systime)))
+        (var tp (touch-point))
+        (var tap (and tp (not was-touched)))  ; Finger just went down
+        (setq was-touched tp)
+        (if (or b tp) (setq last-activity (systime)))
+        (setq warp (and tp (eq mode 'clock)))
 
         (if (eq mode 'clock)
             {
@@ -378,7 +413,8 @@
             }
             {
                 (cond
-                    ((eq b 'short) (step-field))
+                    ((eq b 'short) (step-field 1))
+                    (tap (step-field (if (< (ix tp 1) 120) 1 -1)))
                     ((eq b 'long)
                         (if (= field 5)
                             { (save-set) (setq gps-synced nil) (setq mode 'clock) }
