@@ -6,14 +6,15 @@ The following touch extensions are available:
 2. `touch-load-gt911`
 3. `touch-load-cst9217`
 4. `touch-load-cst836u`
-5. `touch-load-xpt2046`
-6. `touch-read`
-7. `touch-apply-transforms`
-8. `touch-delete`
+5. `touch-load-ft6x36`
+6. `touch-load-xpt2046`
+7. `touch-read`
+8. `touch-apply-transforms`
+9. `touch-delete`
 
 ## Quick Start (I2C Controllers)
 
-Use this for CST816S, GT911, CST9217, and CST836U:
+Use this for CST816S, GT911, CST9217, CST836U and FT6x36:
 
 ```clj
 (touch-load-cst816s sda scl rst int width height [i2c-freq])
@@ -33,7 +34,12 @@ For other I2C controllers, use their matching loader with the same argument patt
 (touch-load-gt911 sda scl rst int width height [i2c-freq])
 (touch-load-cst9217 sda scl rst int width height [i2c-freq])
 (touch-load-cst836u sda scl rst int width height [i2c-freq])
+(touch-load-ft6x36 sda scl rst int width height [i2c-freq])
 ```
+
+`touch-load-ft6x36` covers the FocalTech FT6206, FT6236 and FT6336 (address 0x38), up to 2 points.
+
+Touch uses I2C port 0 unless the hardware config defines `HW_TOUCH_I2C_PORT`. Loading touch on a port that is already open with other pins moves that port to the touch pins, so a board that has other devices on port 0 should give touch its own port.
 
 ## Quick Start (SPI - XPT2046)
 
