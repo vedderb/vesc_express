@@ -33,9 +33,10 @@
  *   so main must set up the display again. RAM and RTC memory are lost.
  * - ST7789 240x240 display on SPI: MOSI 13, SCLK 18, CS 12, DC 38, no reset.
  *   Backlight on GPIO 45, left off by hw_init(): (gpio-write 45 1).
- * - FT6336U touch at 0x38 on its own bus, SDA 39 / SCL 40, INT 16. There is
- *   no FT6336 driver yet. Note that the touch extensions also use I2C port 0,
- *   so a touch driver for this board has to move to port 1.
+ * - FT6336U touch at 0x38 on its own bus, SDA 39 / SCL 40, INT 16, no reset.
+ *   Touch uses I2C port 1 (HW_TOUCH_I2C_PORT) so it does not take port 0 from
+ *   the PMU: (touch-load-ft6x36 39 40 -1 16 240 240). Never put the FT6336
+ *   to sleep, as without a reset pin it cannot be woken again.
  * - GPS (u-blox MIA-M10Q) on UART 1, handled by ublox.c. The Quectel LS550G
  *   fitted to some units does not speak UBX and is not supported.
  * - SX1262 LoRa (SCK 3, MISO 4, MOSI 1, CS 5, RST 8, BUSY 7, DIO1 9): powered
@@ -64,6 +65,9 @@
 #define TWATCH_I2C_SDA				10
 #define TWATCH_I2C_SCL				11
 #define TWATCH_I2C_SPEED			400000
+
+// Touch on its own I2C bus, see above
+#define HW_TOUCH_I2C_PORT			I2C_NUM_1
 
 // Interrupt pins
 #define TWATCH_PMU_INT				21
