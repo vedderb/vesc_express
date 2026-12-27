@@ -447,6 +447,9 @@ static lbm_value ext_set_print_prefix(lbm_value *args, lbm_uint argn) {
 	}
 
 	const char *string = lbm_dec_str(args[0]);
+	if (!string) {
+		return ENC_SYM_TERROR;
+	}
 	strncpy(print_prefix, string, sizeof(print_prefix) - 1);
 
 	return ENC_SYM_TRUE;
@@ -460,6 +463,9 @@ static lbm_value ext_set_fw_name(lbm_value *args, lbm_uint argn) {
 	}
 
 	const char *string = lbm_dec_str(args[0]);
+	if (!string) {
+		return ENC_SYM_TERROR;
+	}
 	strncpy(fw_name, string, sizeof(fw_name) - 1);
 
 	return ENC_SYM_TRUE;
