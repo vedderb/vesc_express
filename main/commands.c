@@ -525,13 +525,14 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		int path_len = strlen(path);
 		ind += path_len + 1;
 		char *from = (char*)data + ind;
-		ind += strlen(from);
+		ind += strlen(from) + 1;
+		bool totals = len > (unsigned int)ind && (data[ind] & 1); // The first line of binary logs after each name
 
 		uint8_t *send_buffer_global = mempools_get_packet_buffer();
 
 		ind = 0;
 		send_buffer_global[ind++] = packet_id;
-		send_buffer_global[ind++] = 0; // Has more
+		send_buffer_global[ind++] = totals ? 0x80 : 0; // Has more, and has totals in the highest bit
 
 		DIR *d;
 		struct dirent *dir;
@@ -561,9 +562,13 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 						strcat(path_file, dir->d_name);
 
 						size_t size = 0;
+						char line[30] = "";
 						if (dir->d_type != DT_DIR) {
 							FILE *f = fopen(path_file, "r");
 							if (f) {
+								if (totals && (!fgets(line, sizeof(line), f) || strncmp(line, "VLOG1", 5) != 0)) {
+									line[0] = 0;
+								}
 								fseek(f, 0, SEEK_END);
 								size = ftell(f);
 								fclose(f);
@@ -583,8 +588,13 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 						strcpy((char*)send_buffer_global + ind, dir->d_name);
 						ind += len_f + 1;
+
+						if (totals) {
+							strcpy((char*)send_buffer_global + ind, line);
+							ind += strlen(line) + 1;
+						}
 					} else {
-						send_buffer_global[1] = 1; // There are more files to list
+						send_buffer_global[1] |= 1; // There are more files to list
 						break;
 					}
 				}

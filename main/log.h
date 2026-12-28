@@ -26,7 +26,6 @@
 #include "sdmmc_cmd.h"
 
 // Functions
-bool log_init(void);
 esp_err_t log_mount_card(int pin_mosi, int pin_miso, int pin_sck, int pin_cs, int freq);
 esp_err_t log_mount_card_sdmmc(int slot, int width, int freq);
 void log_unmount_card(void);

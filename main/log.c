@@ -18,6 +18,7 @@
  */
 
 #include "log.h"
+#include "commands.h"
 #include "conf_general.h"
 #include "nmea.h"
 
@@ -44,6 +45,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <math.h>
 
 typedef struct {
 	char key[25];
@@ -52,8 +54,8 @@ typedef struct {
 	int8_t precision;
 	bool is_relative;
 	bool is_timestamp;
-	double value;
 	bool updated;
+	double value;
 } log_header;
 
 #define LOG_MAX_FIELDS		120
@@ -72,30 +74,185 @@ static spi_nand_flash_device_t *nand_flash_device_handle = 0;
 static bool m_storage_mounted = false;
 #endif
 
-static volatile log_header m_headers[LOG_MAX_FIELDS];
-
-static log_header m_header_ts;
-static log_header m_header_ts_gnss;
-static log_header m_header_lat;
-static log_header m_header_lon;
-static log_header m_header_alt;
-static log_header m_header_hacc;
-static log_header m_header_hvel;
+static log_header * volatile m_headers[LOG_MAX_FIELDS] = {0};
+static bool m_task_running = false;
 
 static volatile int m_field_num = 0;
+static volatile bool m_start = false;
 static volatile float m_rate_hz = 10.0;
 static volatile bool m_append_time = false;
 static volatile bool m_append_gnss = false;
 static volatile bool m_append_gnss_time = false;
+static volatile bool m_binary = false;
 
-static void print_header(log_header *h, FILE *file) {
-	fprintf(file, "%s:%s:%s:%d:%d:%d",
-			h->key, h->name, h->unit,
-			h->precision, h->is_relative, h->is_timestamp);
+// Binary logs (.vesclog) have a line with VLOG1, the duration in s, the distance in m and the energy in Wh, then the
+// header line of the CSV and then the rows, as one stream of bits from an adaptive arithmetic coder. Its state for each
+// file:
+typedef struct {
+	int64_t value; // Last one, in units of the last decimal
+	uint16_t changed[2]; // Probability that it changes, without and with a change of the column before
+	uint16_t negative;
+	uint8_t zeros; // Decimals that were always 0
+	uint8_t bits; // Average size of the changes, times 4
+} log_column;
+
+typedef struct {
+	uint32_t low, high;
+	uint16_t more_rows;
+	uint16_t more_zeros;
+	int64_t start_ms;
+	double start[3]; // Of the totals
+	uint16_t size[16][16]; // By the average size. The first of each row is for the second bit of numbers of that size.
+	log_column columns[];
+} log_encoder;
+
+static log_encoder *m_enc = 0; // 0 for CSV
+static int m_column = 0;
+static bool m_changed = false; // The column before
+
+// Write a bit and adapt p, the probability of a one. A bit that was expected takes less than a bit in the file.
+static void put_bit(FILE *f, uint16_t *p, bool bit) {
+	log_encoder *e = m_enc;
+	uint32_t mid = e->low + (uint32_t)(((uint64_t)(e->high - e->low) * *p) >> 16);
+
+	if (bit) {
+		e->high = mid;
+		*p += (65535 - *p) >> 5;
+	} else {
+		e->low = mid + 1;
+		*p -= *p >> 5;
+	}
+
+	while (((e->low ^ e->high) >> 24) == 0) {
+		fputc(e->high >> 24, f);
+		e->low <<= 8;
+		e->high = e->high << 8 | 255;
+	}
+}
+
+static void put_binary(FILE *f, int precision, double value, bool updated) {
+	static const int16_t units[] = {1, 10, 100, 1000};
+	log_column *c = &m_enc->columns[m_column];
+
+	int64_t scale = 1;
+	for (int i = 0;i < precision;i++) {
+		scale *= 10;
+	}
+	value *= scale;
+
+	// Not when it is nan or too large
+	int64_t diff = 0;
+	if (updated && fabs(value) < 1e18) {
+		diff = (int64_t)(value + (value < 0.0 ? -0.5 : 0.5)) - c->value;
+		c->value += diff;
+	}
+
+	put_bit(f, &c->changed[m_changed], diff != 0);
+	m_changed = diff != 0;
+	if (!m_changed) {
+		return;
+	}
+
+	while (c->zeros > 0) {
+		bool more = diff % units[c->zeros] == 0;
+		put_bit(f, &m_enc->more_zeros, more);
+		if (more) {
+			break;
+		}
+		c->zeros--;
+	}
+
+	put_bit(f, &c->negative, diff < 0);
+	uint64_t x = (uint64_t)llabs(diff) / units[c->zeros];
+	uint16_t *size = m_enc->size[MIN(c->bits / 4, 15)];
+
+	int bits = 1;
+	for (;x >> bits;bits++) {
+		put_bit(f, &size[MIN(bits, 15)], true);
+	}
+	put_bit(f, &size[MIN(bits, 15)], false);
+	c->bits += bits - c->bits / 4;
+
+	// The first bit is always 1
+	for (int i = bits - 2;i >= 0;i--) {
+		uint16_t half = 32768;
+		put_bit(f, i == bits - 2 ? &m_enc->size[MIN(bits, 15)][0] : &half, (x >> i) & 1);
+	}
+}
+
+static void encoder_init(int columns) {
+	m_enc = calloc(1, sizeof(log_encoder) + columns * sizeof(log_column));
+	if (!m_enc) {
+		return;
+	}
+
+	m_enc->high = 0xffffffff;
+	m_enc->start_ms = utils_ms_tot();
+	m_enc->start[0] = m_enc->start[1] = m_enc->start[2] = NAN;
+	m_enc->more_rows = m_enc->more_zeros = 32768;
+	for (int i = 0;i < 16;i++) {
+		for (int j = 0;j < 16;j++) {
+			m_enc->size[i][j] = 32768;
+		}
+	}
+	for (int i = 0;i < columns;i++) {
+		log_column *c = &m_enc->columns[i];
+		c->changed[0] = c->changed[1] = c->negative = 32768;
+		c->zeros = 3;
+		c->bits = 8;
+	}
+}
+
+static void encoder_free(void) {
+	free(m_enc);
+	m_enc = 0;
+}
+
+// Always has the same length and is updated while logging, so that a list of the files can show it
+static void put_totals(FILE *f, int fields) {
+	static const char *keys[] = {"trip_vesc_abs", "cnt_wh", "cnt_wh_chg"};
+	int total[3] = {0};
+
+	for (int i = 0;i < fields;i++) {
+		log_header *h = m_headers[i];
+		for (int j = 0;j < 3;j++) {
+			if (strcmp(h->key, keys[j]) == 0 && !isnan(h->value)) {
+				if (isnan(m_enc->start[j])) {
+					m_enc->start[j] = h->value;
+				}
+				total[j] = h->value - m_enc->start[j];
+			}
+		}
+	}
+
+	char line[30];
+	snprintf(line, sizeof(line), "VLOG1 %7d %7d %7d",
+			(int)((utils_ms_tot() - m_enc->start_ms) / 1000), total[0], total[1] - total[2]);
+	fseek(f, 0, SEEK_SET);
+	fputs(line, f);
+	fseek(f, 0, SEEK_END);
+}
+
+static void put_value(FILE *f, int precision, double value, bool updated) {
+	if (m_enc) {
+		put_binary(f, precision, value, updated);
+	} else {
+		if (m_column) {
+			fputc(';', f);
+		}
+		if (updated) {
+			fprintf(f, "%.*f", precision, value);
+		}
+	}
+	m_column++;
 }
 
 static void log_task(void *arg) {
 	FILE *f_log = 0;
+	int fields = 0;
+	bool append_time = false;
+	bool append_gnss = false;
+	bool append_gnss_time = false;
 	int gga_cnt_last = 0;
 	int rmc_cnt_last = 0;
 	int64_t ms_last = utils_ms_tot();
@@ -125,6 +282,19 @@ static void log_task(void *arg) {
 		if (s->rmc_cnt != rmc_cnt_last) {
 			rmc_updated = true;
 			rmc_cnt_last = s->rmc_cnt;
+		}
+
+		// Also when it was started again since the last sample
+		if (f_log && (m_field_num <= 0 || m_start)) {
+			if (m_enc) {
+				put_bit(f_log, &m_enc->more_rows, false);
+				for (int i = 24;i >= 0;i -= 8) {
+					fputc(m_enc->low >> i, f_log);
+				}
+				encoder_free();
+			}
+			fclose(f_log);
+			f_log = 0;
 		}
 
 		if (m_field_num > 0 && !f_log) {
@@ -160,20 +330,36 @@ static void log_task(void *arg) {
 				}
 				closedir(dir);
 
+				m_start = false;
+				fields = m_field_num;
+				append_time = m_append_time;
+				append_gnss = m_append_gnss;
+				append_gnss_time = m_append_gnss_time;
+				if (m_binary) {
+					encoder_init(fields + append_time + append_gnss_time + append_gnss * 5);
+				}
+				const char *type = m_enc ? "vesclog" : "csv";
+
 				if (date_valid) {
 					sprintf(
 						path,
-						"%slog_can/log_%03d_%02d-%02d-%02d_%02d-%02d-%02d.csv",
+						"%slog_can/log_%03d_%02d-%02d-%02d_%02d-%02d-%02d.%s",
 						file_basepath, highest_index + 1, s->rmc.yy, s->rmc.mo,
-						s->rmc.dd, s->rmc.hh, s->rmc.mm, s->rmc.ss
+						s->rmc.dd, s->rmc.hh, s->rmc.mm, s->rmc.ss, type
 					);
 				} else {
 					sprintf(
-						path, "%slog_can/log_%03d.csv", file_basepath,
-						highest_index + 1
+						path, "%slog_can/log_%03d.%s", file_basepath,
+						highest_index + 1, type
 					);
 				}
 				f_log = fopen(path, "w");
+
+				// Without long file names only the CSV can be created
+				if (!f_log && m_enc) {
+					encoder_free();
+					m_binary = false;
+				}
 			}
 
 			if (f_log) {
@@ -181,118 +367,68 @@ static void log_task(void *arg) {
 				gga_updated = true;
 				rmc_updated = true;
 
-				for (int i = 0;i < m_field_num;i++) {
-					print_header((log_header*)&m_headers[i], f_log);
-					if (i == (m_field_num - 1)) {
-						if (m_append_time || m_append_gnss_time || m_append_gnss) {
-							fprintf(f_log, ";");
-						}
-
-						if (m_append_time) {
-							print_header(&m_header_ts, f_log);
-							if (m_append_gnss_time || m_append_gnss) {
-								fprintf(f_log, ";");
-							}
-						}
-
-						if (m_append_gnss_time) {
-							print_header(&m_header_ts_gnss, f_log);
-							if (m_append_gnss) {
-								fprintf(f_log, ";");
-							}
-						}
-
-						if (m_append_gnss) {
-							print_header(&m_header_lat, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_lon, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_alt, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_hacc, f_log);
-							fprintf(f_log, ";");
-
-							print_header(&m_header_hvel, f_log);
-						}
-
-						fprintf(f_log, "\n");
-					} else {
-						fprintf(f_log, ";");
-					}
+				if (m_enc) {
+					put_totals(f_log, fields);
+					fputc('\n', f_log);
 				}
+				for (int i = 0;i < fields;i++) {
+					log_header *h = m_headers[i];
+					fprintf(f_log, "%s%s:%s:%s:%d:%d:%d", i ? ";" : "",
+							h->key, h->name, h->unit,
+							h->precision, h->is_relative, h->is_timestamp);
+				}
+				if (append_time) {
+					fputs(";t_day:Time:s:3:0:1", f_log);
+				}
+				if (append_gnss_time) {
+					fputs(";t_day_pos:Time GNSS:s:3:0:1", f_log);
+				}
+				if (append_gnss) {
+					fputs(";gnss_lat:Latitude:deg:7:0:0;gnss_lon:Longitude:deg:7:0:0"
+							";gnss_alt:Altitude:m:2:0:0;gnss_h_acc:H. Accuracy GNSS:m:2:0:0"
+							";gnss_h_vel:H. Speed GNSS:km/h:2:0:0", f_log);
+				}
+				fputc('\n', f_log);
 			}
 		}
 
-		if (m_field_num <= 0 && f_log) {
-			fclose(f_log);
-			f_log = 0;
-		}
+		if (f_log && m_field_num > 0) {
+			m_column = 0;
+			m_changed = false;
+			if (m_enc) {
+				put_bit(f_log, &m_enc->more_rows, true);
+			}
 
-		if (f_log) {
-			for (int i = 0;i < m_field_num;i++) {
-				log_header *h = (log_header*)&m_headers[i];
-				if (h->updated) {
-					fprintf(f_log, "%.*f", h->precision, h->value);
-					h->updated = false;
-				}
-				if (i == (m_field_num - 1)) {
-					if (m_append_time || m_append_gnss_time || m_append_gnss) {
-						fprintf(f_log, ";");
-					}
-
-					if (m_append_time) {
-						fprintf(f_log, "%.3f", (float)utils_ms_today() / 1000.0);
-						if (m_append_gnss_time || m_append_gnss) {
-							fprintf(f_log, ";");
-						}
-					}
-
-					if (m_append_gnss_time) {
-						if (gga_updated) {
-							fprintf(f_log, "%.3f", (float)s->gga.ms_today / 1000.0);
-						}
-						if (m_append_gnss) {
-							fprintf(f_log, ";");
-						}
-					}
-
-					if (m_append_gnss) {
-						if (gga_updated) {
-							fprintf(f_log, "%.8f", s->gga.lat);
-						}
-						fprintf(f_log, ";");
-
-						if (gga_updated) {
-							fprintf(f_log, "%.8f", s->gga.lon);
-						}
-						fprintf(f_log, ";");
-
-						if (gga_updated) {
-							fprintf(f_log, "%.2f", s->gga.height);
-						}
-						fprintf(f_log, ";");
-
-						if (gga_updated) {
-							fprintf(f_log, "%.2f", s->gga.h_dop * 4.0);
-						}
-						fprintf(f_log, ";");
-
-						if (rmc_updated) {
-							fprintf(f_log, "%.2f", s->rmc.speed * 3.6);
-						}
-					}
-
-					fprintf(f_log, "\n");
-				} else {
-					fprintf(f_log, ";");
-				}
+			for (int i = 0;i < fields;i++) {
+				log_header *h = m_headers[i];
+				bool updated = h->updated;
+				h->updated = false;
+				put_value(f_log, h->precision, h->value, updated);
+			}
+			if (append_time) {
+				put_value(f_log, 3, (float)utils_ms_today() / 1000.0, true);
+			}
+			if (append_gnss_time) {
+				put_value(f_log, 3, (float)s->gga.ms_today / 1000.0, gga_updated);
+			}
+			if (append_gnss) {
+				int precision = m_enc ? 7 : 8; // The header has 7
+				put_value(f_log, precision, s->gga.lat, gga_updated);
+				put_value(f_log, precision, s->gga.lon, gga_updated);
+				put_value(f_log, 2, s->gga.height, gga_updated);
+				put_value(f_log, 2, s->gga.h_dop * 4.0, gga_updated);
+				put_value(f_log, 2, s->rmc.speed * 3.6, rmc_updated);
+			}
+			if (!m_enc) {
+				fputc('\n', f_log);
 			}
 
 			if (UTILS_AGE_S(tick_last_fsync) > 2.0) {
 				tick_last_fsync = xTaskGetTickCount();
+				if (m_enc) {
+					put_totals(f_log, fields);
+				}
+				fflush(f_log);
 				fsync(fileno(f_log));
 			}
 		}
@@ -504,85 +640,18 @@ esp_err_t log_storage_info(size_t *total, size_t *used) {
 }
 #endif
 
-bool log_init(void) {
-	for (int i = 0;i < LOG_MAX_FIELDS;i++) {
-		sprintf((char*)m_headers[i].key, "key_h%d", i);
-		sprintf((char*)m_headers[i].name, "name_h%d", i);
-		strcpy((char*)m_headers[i].unit, "");
-		m_headers[i].precision = 2;
-		m_headers[i].is_relative = false;
-		m_headers[i].is_timestamp = false;
-		m_headers[i].value = 0.0;
-		m_headers[i].updated = false;
+// Allocated with the first use, 0 when there is no memory
+static log_header *get_header(int i) {
+	if (!m_headers[i]) {
+		log_header *h = calloc(1, sizeof(log_header));
+		if (h) {
+			sprintf(h->key, "key_h%d", i);
+			sprintf(h->name, "name_h%d", i);
+			h->precision = 2;
+		}
+		m_headers[i] = h;
 	}
-
-	// Special headers
-	strcpy(m_header_ts.key, "t_day");
-	strcpy(m_header_ts.name, "Time");
-	strcpy(m_header_ts.unit, "s");
-	m_header_ts.precision = 3;
-	m_header_ts.is_relative = false;
-	m_header_ts.is_timestamp = true;
-	m_header_ts.value = 0.0;
-	m_header_ts.updated = false;
-
-	strcpy(m_header_ts_gnss.key, "t_day_pos");
-	strcpy(m_header_ts_gnss.name, "Time GNSS");
-	strcpy(m_header_ts_gnss.unit, "s");
-	m_header_ts_gnss.precision = 3;
-	m_header_ts_gnss.is_relative = false;
-	m_header_ts_gnss.is_timestamp = true;
-	m_header_ts_gnss.value = 0.0;
-	m_header_ts_gnss.updated = false;
-
-	strcpy(m_header_lat.key, "gnss_lat");
-	strcpy(m_header_lat.name, "Latitude");
-	strcpy(m_header_lat.unit, "deg");
-	m_header_lat.precision = 7;
-	m_header_lat.is_relative = false;
-	m_header_lat.is_timestamp = false;
-	m_header_lat.value = 0.0;
-	m_header_lat.updated = false;
-
-	strcpy(m_header_lon.key, "gnss_lon");
-	strcpy(m_header_lon.name, "Longitude");
-	strcpy(m_header_lon.unit, "deg");
-	m_header_lon.precision = 7;
-	m_header_lon.is_relative = false;
-	m_header_lon.is_timestamp = false;
-	m_header_lon.value = 0.0;
-	m_header_lon.updated = false;
-
-	strcpy(m_header_alt.key, "gnss_alt");
-	strcpy(m_header_alt.name, "Altitude");
-	strcpy(m_header_alt.unit, "m");
-	m_header_alt.precision = 2;
-	m_header_alt.is_relative = false;
-	m_header_alt.is_timestamp = false;
-	m_header_alt.value = 0.0;
-	m_header_alt.updated = false;
-
-	strcpy(m_header_hacc.key, "gnss_h_acc");
-	strcpy(m_header_hacc.name, "H. Accuracy GNSS");
-	strcpy(m_header_hacc.unit, "m");
-	m_header_hacc.precision = 2;
-	m_header_hacc.is_relative = false;
-	m_header_hacc.is_timestamp = false;
-	m_header_hacc.value = 0.0;
-	m_header_hacc.updated = false;
-
-	strcpy(m_header_hvel.key, "gnss_h_vel");
-	strcpy(m_header_hvel.name, "H. Speed GNSS");
-	strcpy(m_header_hvel.unit, "km/h");
-	m_header_hvel.precision = 2;
-	m_header_hvel.is_relative = false;
-	m_header_hvel.is_timestamp = false;
-	m_header_hvel.value = 0.0;
-	m_header_hvel.updated = false;
-
-	xTaskCreatePinnedToCore(log_task, "log", 3072, NULL, 8, NULL, tskNO_AFFINITY);
-
-	return true;
+	return m_headers[i];
 }
 
 void log_process_packet(unsigned char *data, unsigned int len) {
@@ -601,11 +670,27 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 		mkdir(path, 0775);
 
 		int32_t ind = 0;
-		m_field_num = buffer_get_int16(data, &ind);
+		int field_num = buffer_get_int16(data, &ind);
 		m_rate_hz = buffer_get_float32_auto(data, &ind);
 		m_append_time = data[ind++];
 		m_append_gnss = data[ind++];
 		m_append_gnss_time = data[ind++];
+		m_binary = len > (unsigned int)ind && (data[ind] & 1); // Not sent by older firmware
+
+		int fields = 0;
+		while (fields < MIN(field_num, LOG_MAX_FIELDS) && get_header(fields)) {
+			fields++;
+		}
+		if (!m_task_running) {
+			m_task_running = xTaskCreatePinnedToCore(log_task, "log", 3072, NULL, 8, NULL, tskNO_AFFINITY) == pdPASS;
+		}
+		if (!m_task_running || fields < field_num) {
+			commands_printf("Not enough memory for the log, or too many fields");
+			break;
+		}
+
+		m_start = true;
+		m_field_num = fields; // Starts the log
 	} break;
 
 	case COMM_LOG_STOP: {
@@ -615,40 +700,22 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 	case COMM_LOG_CONFIG_FIELD: {
 		int32_t ind = 0;
 		int field_ind = buffer_get_int16(data, &ind);
-		if (field_ind >= 0 && field_ind < LOG_MAX_FIELDS) {
-			strncpy((char*)m_headers[field_ind].key, (char*)data + ind, sizeof(m_headers[field_ind].key));
-			m_headers[field_ind].key[sizeof(m_headers[field_ind].key) - 1] = '\0';
-			ind += strlen((char*)(data + ind)) + 1;
+		log_header *h = field_ind >= 0 && field_ind < LOG_MAX_FIELDS ? get_header(field_ind) : 0;
+		if (h) {
+			ind += strlcpy(h->key, (char*)data + ind, sizeof(h->key)) + 1;
+			ind += strlcpy(h->name, (char*)data + ind, sizeof(h->name)) + 1;
+			ind += strlcpy(h->unit, (char*)data + ind, sizeof(h->unit)) + 1;
+			h->precision = data[ind++];
+			h->is_relative = data[ind++];
+			h->is_timestamp = data[ind++];
 
-			strncpy((char*)m_headers[field_ind].name, (char*)data + ind, sizeof(m_headers[field_ind].name));
-			m_headers[field_ind].name[sizeof(m_headers[field_ind].name) - 1] = '\0';
-			ind += strlen((char*)(data + ind)) + 1;
-
-			strncpy((char*)m_headers[field_ind].unit, (char*)data + ind, sizeof(m_headers[field_ind].unit));
-			m_headers[field_ind].unit[sizeof(m_headers[field_ind].unit) - 1] = '\0';
-			ind += strlen((char*)(data + ind)) + 1;
-
-			m_headers[field_ind].precision = data[ind++];
-			m_headers[field_ind].is_relative = data[ind++];
-			m_headers[field_ind].is_timestamp = data[ind++];
+			// Not the last value of the log before
+			h->value = NAN;
+			h->updated = false;
 		}
 	} break;
 
-	case COMM_LOG_DATA_F32: {
-		int32_t ind = 0;
-		int field_ind = buffer_get_int16(data, &ind);
-
-		if (field_ind < 0) {
-			break;
-		}
-
-		while (field_ind < LOG_MAX_FIELDS && ind < len) {
-			m_headers[field_ind].value = buffer_get_float32_auto(data, &ind);
-			m_headers[field_ind].updated = true;
-			field_ind++;
-		}
-	} break;
-
+	case COMM_LOG_DATA_F32:
 	case COMM_LOG_DATA_F64: {
 		int32_t ind = 0;
 		int field_ind = buffer_get_int16(data, &ind);
@@ -658,9 +725,13 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 		}
 
 		while (field_ind < LOG_MAX_FIELDS && ind < len) {
-			m_headers[field_ind].value = buffer_get_float64_auto(data, &ind);
-			m_headers[field_ind].updated = true;
-			field_ind++;
+			double value = packet_id == COMM_LOG_DATA_F64 ?
+					buffer_get_float64_auto(data, &ind) : buffer_get_float32_auto(data, &ind);
+			volatile log_header *h = m_headers[field_ind++];
+			if (h) {
+				h->value = value;
+				h->updated = true;
+			}
 		}
 	} break;
 
