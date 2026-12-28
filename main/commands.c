@@ -721,28 +721,39 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 			f_last = fopen(path_full, "w");
 			f_last_offset = 0;
+
+#if CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
+			// The default buffer is so small that every sector is written to the card on its own
+			static EXT_RAM_BSS_ATTR char f_buffer[8192];
+			if (f_last) {
+				setvbuf(f_last, f_buffer, _IOFBF, sizeof(f_buffer));
+			}
+#endif
 		}
 
-		if (f_last) {
-			if (f_last_offset == offset) {
-				ok = (len - ind) == fwrite(data + ind, 1, len - ind, f_last);
-				if (ok) {
-					f_last_offset += len - ind;
-				} else {
-					fclose(f_last);
-					f_last = 0;
-				}
+		if (f_last && f_last_offset == offset) {
+			ok = (len - ind) == fwrite(data + ind, 1, len - ind, f_last);
+			if (ok) {
+				f_last_offset += len - ind;
 			} else {
-				// This was probably a retry if this is true, although that is not a safe assumption
-				if (f_last_offset - (len - ind) == offset) {
-					ok = true;
-				}
+				fclose(f_last);
+				f_last = 0;
 			}
+		} else if (offset > 0 && f_last_offset - (len - ind) == offset) {
+			// This was probably a retry, although that is not a safe assumption. The
+			// file is already closed if it was the last chunk.
+			ok = true;
 		}
 
 		if (f_last && f_last_offset == size) {
+			ok = fflush(f_last) == 0;
 			fclose(f_last);
 			f_last = 0;
+
+			// Without this, a retry would be reported as written
+			if (!ok) {
+				f_last_offset = 0;
+			}
 		}
 
 		ind = 0;
