@@ -36,8 +36,13 @@
 #include "hal/twai_ll.h"
 #define CAN_LL_SET_INTRS(id, mask)	twai_ll_set_enabled_intrs(TWAI_LL_GET_HW(id), mask)
 #define CAN_LL_INTR_BEI				TWAI_LL_INTR_BEI
+#ifdef TWAI_LL_STATUS_MS
 #define CAN_LL_RX_OVERRUN(id)		(twai_ll_get_rx_msg_count(TWAI_LL_GET_HW(id)) > 0 && \
 									(twai_ll_get_status(TWAI_LL_GET_HW(id)) & TWAI_LL_STATUS_MS))
+#else
+// On the ESP32 the driver flushes the FIFO on overrun without calling can_rx_done
+#define CAN_LL_RX_OVERRUN(id)		false
+#endif
 #endif
 #include "freertos/queue.h"
 #include "comm_can.h"
