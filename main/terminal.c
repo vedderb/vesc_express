@@ -39,6 +39,17 @@
 #include "spi_flash_mmap.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_attr.h"
+#include "esp_cpu.h"
+#include "esp_private/panic_internal.h"
+
+#ifdef __XTENSA__
+#include "xtensa_context.h"
+#define FRAME_RETURN_ADDR(frame)			((const XtExcFrame*)(frame))->a0
+#else
+#include "riscv/rvruntime-frames.h"
+#define FRAME_RETURN_ADDR(frame)			((const RvExcFrame*)(frame))->ra
+#endif
 
 // Settings
 #define CALLBACK_LEN						40
@@ -56,6 +67,11 @@ typedef struct {
 	unsigned long task_run_time;
 } taskinfo_struct;
 
+typedef struct {
+	uint32_t init_flag;
+	void *pc[SOC_CPU_CORES_NUM];
+	void *ra[SOC_CPU_CORES_NUM];
+} crash_info;
 
 // Private variables
 static terminal_callback_struct callbacks[CALLBACK_LEN];
@@ -64,6 +80,29 @@ static int callback_write = 0;
 static taskinfo_struct *prev_taskinfo = NULL;
 static size_t prev_taskinfo_n = 0;
 static uint32_t prev_time = 0;
+
+static RTC_NOINIT_ATTR crash_info crash_rtc;
+static crash_info crash_prev;
+
+void __real_esp_panic_handler(panic_info_t *info);
+
+void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info) {
+	for (int i = 0;i < SOC_CPU_CORES_NUM;i++) {
+		const void *frame = g_exc_frames[i];
+		crash_rtc.pc[i] = frame ? esp_cpu_pc_to_addr(panic_get_address(frame)) : NULL;
+		crash_rtc.ra[i] = frame ? esp_cpu_pc_to_addr(FRAME_RETURN_ADDR(frame)) : NULL;
+	}
+	crash_rtc.init_flag = VAR_INIT_CODE;
+
+	__real_esp_panic_handler(info);
+}
+
+// Cleared at every boot, as a watchdog can also reset the chip without running
+// the panic handler and then an old location would be shown.
+static void __attribute__((constructor)) crash_info_init(void) {
+	crash_prev = crash_rtc;
+	crash_rtc.init_flag = 0;
+}
 
 const char* utils_hw_type_to_string(HW_TYPE hw) {
 	switch (hw) {
@@ -242,6 +281,12 @@ void terminal_process_string(char *str) {
 		}
 
 		commands_printf("Reset Reason      : %d", esp_reset_reason());
+
+		if (crash_prev.init_flag == VAR_INIT_CODE) {
+			for (int i = 0;i < SOC_CPU_CORES_NUM;i++) {
+				commands_printf("Crash CPU%d        : PC %p RA %p", i, crash_prev.pc[i], crash_prev.ra[i]);
+			}
+		}
 
 		commands_printf(" ");
 	} else if (strcmp(argv[0], "fw_info") == 0) {
