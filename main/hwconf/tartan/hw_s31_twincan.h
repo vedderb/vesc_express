@@ -5,6 +5,8 @@
 
 #define HW_NAME                     "S31 TwinCAN"
 #define HW_TARGET                   "esp32s31_n16r16v"
+#define HW_USE_USB_RAW
+#define HW_USE_USB_CDC
 #define HW_INIT_HOOK()              hw_init()
 
 // UART

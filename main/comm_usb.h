@@ -20,7 +20,27 @@
 #ifndef MAIN_COMM_USB_H_
 #define MAIN_COMM_USB_H_
 
+#include <stdbool.h>
+#include <stdint.h>
+
 void comm_usb_init(void);
 void comm_usb_send_packet(unsigned char *data, unsigned int len);
+bool comm_usb_is_connected(void);
+
+#if defined(HW_USE_USB_RAW) || defined(HW_USE_USB_CDC)
+void comm_usb_reset_raw(void);
+#endif
+
+#ifdef HW_USE_USB_RAW
+void comm_usb_use_vesc_decoder(bool use);
+unsigned int comm_usb_read_raw(uint8_t *data, unsigned int len);
+unsigned int comm_usb_write_raw(const uint8_t *data, unsigned int len);
+#endif
+
+#ifdef HW_USE_USB_CDC
+bool comm_usb_cdc_available(void);
+unsigned int comm_usb_cdc_read(uint8_t *data, unsigned int len);
+unsigned int comm_usb_cdc_write(const uint8_t *data, unsigned int len);
+#endif
 
 #endif /* MAIN_COMM_USB_H_ */

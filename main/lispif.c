@@ -286,6 +286,11 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 
 		if (!running) {
 			ok = pause_eval(0, 2000);
+#if defined(HW_USE_USB_RAW) || defined(HW_USE_USB_CDC)
+			if (ok) {
+				lispif_reset_usb();
+			}
+#endif
 		} else {
 			ok = lispif_restart(true, true);
 		}
@@ -866,6 +871,10 @@ void lispif_stop(void) {
 	}
 	repl_cid = -1;
 	repl_cid_for_buffer = -1;
+
+#if defined(HW_USE_USB_RAW) || defined(HW_USE_USB_CDC)
+	lispif_reset_usb();
+#endif
 
 	lispif_unlock_lbm();
 }
