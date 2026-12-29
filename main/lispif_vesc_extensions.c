@@ -927,7 +927,15 @@ void lispif_invalidate_app_data_source(send_func_t reply) {
 	portEXIT_CRITICAL(&app_data_mux);
 }
 
-static bool app_data_bind_reply(lbm_cid cid, uint32_t token) {
+typedef enum {
+	APP_DATA_BIND_OK = 0,
+	APP_DATA_BIND_STALE,
+	APP_DATA_BIND_NO_SLOT,
+} app_data_bind_res_t;
+
+// A stale token is bound as well, so that the replies are dropped instead of
+// following the previous binding or the last command connection.
+static app_data_bind_res_t app_data_bind_reply(lbm_cid cid, uint32_t token) {
 	bool valid = token == 0;
 	int slot = -1;
 	int free_slot = -1;
@@ -945,11 +953,14 @@ static bool app_data_bind_reply(lbm_cid cid, uint32_t token) {
 	if (slot < 0) {
 		slot = free_slot;
 	}
-	if (valid && slot >= 0) {
+	if (slot >= 0) {
 		app_data_bindings[slot] = (app_data_binding_t){ cid, token };
 	}
 	portEXIT_CRITICAL(&app_data_mux);
-	return valid && (slot >= 0 || token == 0);
+	if (slot < 0 && token) {
+		return APP_DATA_BIND_NO_SLOT;
+	}
+	return valid ? APP_DATA_BIND_OK : APP_DATA_BIND_STALE;
 }
 
 // A stale explicit route drops the reply; it must never fall back to another client.
@@ -978,8 +989,12 @@ void lispif_clear_app_data_reply(lbm_cid cid) {
 
 static lbm_value ext_app_data_reply(lbm_value *args, lbm_uint argn) {
 	LBM_CHECK_ARGN_NUMBER(1);
-	return app_data_bind_reply(lbm_get_current_cid(), lbm_dec_as_u32(args[0]))
-		? ENC_SYM_TRUE : ENC_SYM_EERROR;
+
+	switch (app_data_bind_reply(lbm_get_current_cid(), lbm_dec_as_u32(args[0]))) {
+	case APP_DATA_BIND_OK: return ENC_SYM_TRUE;
+	case APP_DATA_BIND_STALE: return ENC_SYM_NIL;
+	default: return ENC_SYM_EERROR;
+	}
 }
 
 static void send_app_data(unsigned char *data, unsigned int len, int interface, int can_id) {

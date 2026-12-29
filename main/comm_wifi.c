@@ -25,6 +25,7 @@
 #include "main.h"
 #include "packet.h"
 #include "commands.h"
+#include "lispif.h"
 #include "datatypes.h"
 
 #include <string.h>
@@ -206,7 +207,7 @@ static const char *wifi_reason_to_str(wifi_err_reason_t reason) {
 	}
 }
 
-static void do_comm(const int sock, comm_state *comm) {
+static void do_comm(const int sock, comm_state *comm, send_func_t reply_func) {
 	int len;
 	char rx_buffer[128];
 
@@ -221,6 +222,9 @@ static void do_comm(const int sock, comm_state *comm) {
 	} while (len > 0);
 
 	comm->socket = -1;
+
+	// Late Lisp replies must not reach the next client on this port.
+	lispif_invalidate_app_data_source(reply_func);
 }
 
 static void set_socket_options(int sock) {
@@ -273,7 +277,7 @@ static void tcp_task_local(void *arg) {
 				comm_local.ip_client.addr = addr.sin_addr.s_addr;
 				set_socket_options(sock);
 				packet_reset(comm_local.packet);
-				do_comm(sock, &comm_local);
+				do_comm(sock, &comm_local, comm_wifi_send_packet_local);
 				shutdown(sock, SHUT_RDWR);
 				close(sock);
 			}
@@ -313,7 +317,7 @@ static void tcp_task_hub(void *arg) {
 				sprintf(buf, "VESC:%s:%s\n", backup.config.tcp_hub_id, backup.config.tcp_hub_pass);
 				send(sock, buf, strlen(buf) + 1, 0);
 			}
-			do_comm(sock, &comm_hub);
+			do_comm(sock, &comm_hub, comm_wifi_send_packet_hub);
 		}
 		
 		shutdown(sock, 0);
