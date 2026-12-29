@@ -5524,9 +5524,10 @@ static lbm_value ext_uart_stop(lbm_value *args, lbm_uint argn) {
 			uart_driver_delete(m_uart_selected);
 		}
 		xSemaphoreGive(m_uart_mutex);
+
+		m_uart_started[m_uart_selected] = false;
 	}
 
-	m_uart_started[m_uart_selected] = false;
 	m_uart_selected = -1;
 
 	return ENC_SYM_TRUE;
