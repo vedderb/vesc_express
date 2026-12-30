@@ -19,6 +19,7 @@
 
 #include "nmea.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -60,12 +61,18 @@ const char* nmea_fix_type(void) {
 bool nmea_decode_string(const char *data) {
 	bool ok = false;
 
-	static nmea_gsv_info_t gpgsv;
-	static nmea_gsv_info_t glgsv;
+	// GPS and GLONASS. Allocated here, as most boards have no GNSS receiver
+	static nmea_gsv_info_t *gsv = 0;
+	if (!gsv) {
+		gsv = calloc(2, sizeof(nmea_gsv_info_t));
+		if (!gsv) {
+			return false;
+		}
+	}
 
 	int gga_res = nmea_decode_gga(data, &(m_state.gga));
-	int gpgsv_res = nmea_decode_gsv("GP", data, &gpgsv);
-	int glgsv_res = nmea_decode_gsv("GL", data, &glgsv);
+	int gpgsv_res = nmea_decode_gsv("GP", data, &gsv[0]);
+	int glgsv_res = nmea_decode_gsv("GL", data, &gsv[1]);
 	int rmc_res = nmea_decode_rmc(data, &(m_state.rmc));
 
 	if (gga_res >= 0) {
@@ -75,14 +82,14 @@ bool nmea_decode_string(const char *data) {
 	}
 
 	if (gpgsv_res == 1) {
-		nmea_sync_gsv_info(&(m_state.gsv), &gpgsv);
+		nmea_sync_gsv_info(&(m_state.gsv), &gsv[0]);
 		m_state.gsv.update_time = xTaskGetTickCount();
 		m_state.gsv_gp_cnt++;
 		ok = true;
 	}
 
 	if (glgsv_res == 1) {
-		nmea_sync_gsv_info(&(m_state.gsv), &glgsv);
+		nmea_sync_gsv_info(&(m_state.gsv), &gsv[1]);
 		m_state.gsv.update_time = xTaskGetTickCount();
 		m_state.gsv_gl_cnt++;
 		ok = true;
