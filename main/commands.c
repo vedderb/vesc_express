@@ -22,6 +22,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
 
 #include "comm_usb.h"
 #include "freertos/FreeRTOS.h"
@@ -794,10 +796,14 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		strcpy(path_full, file_basepath);
 		strcat(path_full, path);
 
+		// It is there already on a retry, when only the reply was lost
+		struct stat st;
+		bool ok = mkdir(path_full, 0775) == 0 || (stat(path_full, &st) == 0 && S_ISDIR(st.st_mode));
+
 		ind = 0;
 		uint8_t send_buffer[50];
 		send_buffer[ind++] = packet_id;
-		send_buffer[ind++] = mkdir(path_full, 0775) == 0;
+		send_buffer[ind++] = ok;
 		reply_func(send_buffer, ind);
 	} break;
 
@@ -811,10 +817,14 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		strcpy(path_full, file_basepath);
 		strcat(path_full, path);
 
+		// It is gone already on a retry, when only the reply was lost
+		struct stat st;
+		bool ok = (stat(path_full, &st) != 0 && errno == ENOENT) || utils_rmtree(path_full);
+
 		ind = 0;
 		uint8_t send_buffer[50];
 		send_buffer[ind++] = packet_id;
-		send_buffer[ind++] = utils_rmtree(path_full);
+		send_buffer[ind++] = ok;
 		reply_func(send_buffer, ind);
 	} break;
 
