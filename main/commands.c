@@ -525,7 +525,8 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		int path_len = strlen(path);
 		ind += path_len + 1;
 		char *from = (char*)data + ind;
-		ind += strlen(from);
+		ind += strlen(from) + 1;
+		bool send_space = ind < len && data[ind];
 
 		uint8_t *send_buffer_global = mempools_get_packet_buffer();
 
@@ -594,6 +595,25 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		reply_func(send_buffer_global, ind);
 		mempools_free_packet_buffer(send_buffer_global);
+
+		// In a packet of its own, as the first time can take seconds when the free clusters have to be counted
+		if (send_space) {
+			char basepath[strlen(file_basepath) + 1];
+			strcpy(basepath, file_basepath);
+			basepath[strlen(file_basepath) - 1] = '\0';
+
+			uint64_t total = 0;
+			uint64_t free = 0;
+			if (esp_vfs_fat_info(basepath, &total, &free) == ESP_OK) {
+				uint8_t send_buffer[10];
+				ind = 0;
+				send_buffer[ind++] = packet_id;
+				send_buffer[ind++] = 2; // Free and total space in kB instead of files
+				buffer_append_uint32(send_buffer, free / 1024, &ind);
+				buffer_append_uint32(send_buffer, total / 1024, &ind);
+				reply_func(send_buffer, ind);
+			}
+		}
 	} break;
 
 	case COMM_FILE_READ: {
