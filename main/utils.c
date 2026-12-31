@@ -19,6 +19,7 @@
     */
 
 #include "utils.h"
+#include "log.h"
 #include "soc/gpio_pins.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
@@ -102,7 +103,8 @@ bool utils_rmtree(const char *path) {
 	stat(path, &stat_path);
 
 	if (S_ISDIR(stat_path.st_mode) == 0) {
-		return unlink(path) == 0;
+		// FatFs would go on writing the log to clusters that other files can use
+		return !log_is_recording(path) && unlink(path) == 0;
 	}
 
 	if ((dir = opendir(path)) == NULL) {

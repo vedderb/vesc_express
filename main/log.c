@@ -87,6 +87,7 @@ static volatile float m_rate_hz = 10.0;
 static volatile bool m_append_time = false;
 static volatile bool m_append_gnss = false;
 static volatile bool m_append_gnss_time = false;
+static char m_log_name[64] = "";
 
 static void print_header(log_header *h, FILE *file) {
 	fprintf(file, "%s:%s:%s:%d:%d:%d",
@@ -173,7 +174,11 @@ static void log_task(void *arg) {
 						highest_index + 1
 					);
 				}
+				strlcpy(m_log_name, strrchr(path, '/') + 1, sizeof(m_log_name));
 				f_log = fopen(path, "w");
+				if (!f_log) {
+					m_log_name[0] = '\0';
+				}
 			}
 
 			if (f_log) {
@@ -229,6 +234,7 @@ static void log_task(void *arg) {
 		if (m_field_num <= 0 && f_log) {
 			fclose(f_log);
 			f_log = 0;
+			m_log_name[0] = '\0';
 		}
 
 		if (f_log) {
@@ -583,6 +589,12 @@ bool log_init(void) {
 	xTaskCreatePinnedToCore(log_task, "log", 3072, NULL, 8, NULL, tskNO_AFFINITY);
 
 	return true;
+}
+
+bool log_is_recording(const char *path) {
+	// Only the name, as the same folder can be written in several ways. FAT ignores the case.
+	const char *name = strrchr(path, '/');
+	return strcasecmp(name ? name + 1 : path, m_log_name) == 0 && m_log_name[0];
 }
 
 void log_process_packet(unsigned char *data, unsigned int len) {
