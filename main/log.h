@@ -35,6 +35,7 @@ void log_unmount_nand_flash(void);
 esp_err_t log_mount_storage(void);
 void log_unmount_storage(void);
 esp_err_t log_storage_info(size_t *total, size_t *used);
+bool log_is_recording(const char *path);
 void log_process_packet(unsigned char *data, unsigned int len);
 
 // Global variables
