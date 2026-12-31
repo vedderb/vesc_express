@@ -229,7 +229,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		send_func = reply_func;
 	}
 
-	if (!send_func_can_fwd) {
+	if (!send_func_can_fwd && !comm_can_is_reply_func(reply_func)) {
 		send_func_can_fwd = reply_func;
 	}
 
