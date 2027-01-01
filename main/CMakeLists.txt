@@ -117,6 +117,7 @@ set(COMPONENT_ADD_INCLUDEDIRS
 "config"
 "hwconf"
 "hwconf/devkits"
+"hwconf/jetfleet/jfbms32"
 "hwconf/tartan"
 "hwconf/trampa"
 "hwconf/trampa/bms_rb"
@@ -160,6 +161,20 @@ idf_component_register(SRCS ${COMPONENT_SRCS}
 )
 
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
+
+# Used by lispif_vesc_extensions.c to fix ESP-NOW
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=ieee80211_post_hmac_tx")
+
+# SPIFFS takes about 25 kB of flash, so it is only built when there is a partition for it
+if(CONFIG_PARTITION_TABLE_CUSTOM)
+    idf_build_get_property(project_dir PROJECT_DIR)
+    get_filename_component(partition_file "${CONFIG_PARTITION_TABLE_CUSTOM_FILENAME}" ABSOLUTE BASE_DIR "${project_dir}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${partition_file}")
+    file(STRINGS "${partition_file}" storage_partition REGEX "^storage *,")
+    if(storage_partition)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE HAS_STORAGE_PARTITION)
+    endif()
+endif()
 
 if(CONFIG_BT_NIMBLE_ENABLED)
     idf_component_get_property(bt_dir bt COMPONENT_DIR)

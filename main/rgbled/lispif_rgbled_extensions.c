@@ -296,6 +296,8 @@ static bool led_chan_ensure(int pin, const char **err_reason) {
 #if SOC_RMT_SUPPORT_DMA
 			.mem_block_symbols = 256,
 			.flags.with_dma = 1,
+#elif CONFIG_IDF_TARGET_ESP32
+			.mem_block_symbols = 512,
 #else
 			.mem_block_symbols = 64,
 #endif

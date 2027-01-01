@@ -78,6 +78,7 @@
 #if CONFIG_ESP_WIFI_ENABLED && !CONFIG_IDF_TARGET_ESP32P4
 #include "esp_now.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "esp_crc.h"
 #endif
 #include "driver/i2c_master.h"
@@ -2351,6 +2352,19 @@ static void esp_rx_fun(void *arg) {
 	}
 }
 
+// The Wi-Fi library adds ESP-NOW frames to its TX queue without taking its lock, which can
+// break the queue and stop all sending until a restart. Take the lock here.
+// See https://github.com/espressif/esp-idf/issues/19405
+extern SemaphoreHandle_t g_wifi_global_lock;
+int __real_ieee80211_post_hmac_tx(void *eb);
+
+int __wrap_ieee80211_post_hmac_tx(void *eb) {
+	xSemaphoreTakeRecursive(g_wifi_global_lock, portMAX_DELAY);
+	int res = __real_ieee80211_post_hmac_tx(eb);
+	xSemaphoreGiveRecursive(g_wifi_global_lock);
+	return res;
+}
+
 static void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
 	lbm_unblock_ctx_unboxed(esp_now_send_cid, status == ESP_NOW_SEND_SUCCESS ? ENC_SYM_TRUE : ENC_SYM_NIL);
 }
@@ -3638,7 +3652,7 @@ static lbm_value ext_sleep_deep(lbm_value *args, lbm_uint argn) {
 
 	float sleep_time = lbm_dec_as_float(args[0]);
 	if (sleep_time > 0) {
-		esp_sleep_enable_timer_wakeup((uint32_t)(sleep_time * 1.0e6));
+		esp_sleep_enable_timer_wakeup((uint64_t)((double)sleep_time * 1.0e6));
 	}
 
 	esp_deep_sleep_start();
@@ -3655,7 +3669,7 @@ static lbm_value ext_sleep_light(lbm_value *args, lbm_uint argn) {
 
 	float sleep_time = lbm_dec_as_float(args[0]);
 	if (sleep_time > 0) {
-		esp_sleep_enable_timer_wakeup((uint32_t)(sleep_time * 1.0e6));
+		esp_sleep_enable_timer_wakeup((uint64_t)((double)sleep_time * 1.0e6));
 	}
 
 	esp_light_sleep_start();
@@ -3981,7 +3995,7 @@ static lbm_value ext_f_connect_nand(lbm_value *args, lbm_uint argn) {
 	return res ? ENC_SYM_TRUE : ENC_SYM_NIL;
 }
 
-#ifdef HW_INTERNAL_FS
+#ifdef HAS_STORAGE_PARTITION
 // (f-connect-storage) -> t or nil
 static lbm_value ext_f_connect_storage(lbm_value *args, lbm_uint argn) {
 	(void)args;
@@ -4023,7 +4037,7 @@ static lbm_value ext_f_disconnect(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
 	log_unmount_card();
 	log_unmount_nand_flash();
-#ifdef HW_INTERNAL_FS
+#ifdef HAS_STORAGE_PARTITION
 	log_unmount_storage();
 #endif
 	return ENC_SYM_TRUE;
@@ -7352,9 +7366,12 @@ void lispif_load_vesc_extensions(bool main_found) {
 		// File System
 		lbm_add_extension("f-connect", ext_f_connect);
 		lbm_add_extension("f-connect-nand", ext_f_connect_nand);
-#ifdef HW_INTERNAL_FS
-		lbm_add_extension("f-connect-storage", ext_f_connect_storage);
-		lbm_add_extension("f-storage-info", ext_f_storage_info);
+#ifdef HAS_STORAGE_PARTITION
+		// A firmware update does not change the partition table, so an older one can be without it
+		if (esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "storage")) {
+			lbm_add_extension("f-connect-storage", ext_f_connect_storage);
+			lbm_add_extension("f-storage-info", ext_f_storage_info);
+		}
 #endif
 		lbm_add_extension("f-disconnect", ext_f_disconnect);
 		lbm_add_extension("f-open", ext_f_open);

@@ -188,6 +188,15 @@ static const can_decoder_t can2_decoder = {
 };
 #endif
 
+bool comm_can_is_reply_func(void (*func)(unsigned char *data, unsigned int len)) {
+#if defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32S31)
+	if (func == send_packet_wrapper_can2) {
+		return true;
+	}
+#endif
+	return func == send_packet_wrapper;
+}
+
 static void decode_msg(const can_decoder_t *dec, can_message_t *msg, bool is_replaced) {
 	can_rx_state_t *rx = dec->rx;
 	uint8_t *data8 = msg->data;
