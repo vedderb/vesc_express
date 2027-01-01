@@ -883,6 +883,10 @@ static lbm_value ext_secs_since(lbm_value *args, lbm_uint argn) {
 }
 
 static void send_app_data(unsigned char *data, unsigned int len, int interface, int can_id) {
+	if (len > (PACKET_MAX_PL_LEN - 1)) {
+		len = PACKET_MAX_PL_LEN - 1;
+	}
+
 	int32_t index = 0;
 	uint8_t *send_buffer_global = mempools_get_lbm_packet_buffer();
 	send_buffer_global[index++] = COMM_CUSTOM_APP_DATA;
@@ -994,6 +998,12 @@ static lbm_value ext_send_data(lbm_value *args, lbm_uint argn) {
 		}
 	}
 
+	// One byte of the packet is used for the command
+	if (ind > (PACKET_MAX_PL_LEN - 1)) {
+		lbm_set_error_reason("Too much data");
+		return ENC_SYM_EERROR;
+	}
+
 	send_app_data(to_send_ptr, ind, interface, can_id);
 
 	return ENC_SYM_TRUE;
@@ -1004,6 +1014,7 @@ static volatile lbm_cid recv_data_cid = -1;
 static lbm_value ext_recv_data(lbm_value *args, lbm_uint argn) {
 	if (argn > 1 || (argn == 1 && !lbm_is_number(args[0]))) {
 		lbm_set_error_reason((char*)lbm_error_str_incorrect_arg);
+		return ENC_SYM_TERROR;
 	}
 
 	float timeout = -1.0;
@@ -1630,6 +1641,7 @@ static volatile lbm_cid can2_recv_eid_cid = -1;
 static lbm_value ext_can_recv_sid(lbm_value *args, lbm_uint argn) {
 	if (argn > 1 || (argn == 1 && !lbm_is_number(args[0]))) {
 		lbm_set_error_reason((char*)lbm_error_str_incorrect_arg);
+		return ENC_SYM_TERROR;
 	}
 
 	float timeout = -1.0;
@@ -1651,6 +1663,7 @@ static lbm_value ext_can_recv_sid(lbm_value *args, lbm_uint argn) {
 static lbm_value ext_can_recv_eid(lbm_value *args, lbm_uint argn) {
 	if (argn > 1 || (argn == 1 && !lbm_is_number(args[0]))) {
 		lbm_set_error_reason((char*)lbm_error_str_incorrect_arg);
+		return ENC_SYM_TERROR;
 	}
 
 	float timeout = -1.0;
@@ -2253,7 +2266,7 @@ static lbm_value ext_ioboard_get_digital(lbm_value *args, lbm_uint argn) {
 	io_board_digial_inputs *val = comm_can_get_io_board_digital_in_id(id);
 
 	if (val) {
-		return lbm_enc_i(val->inputs >> (channel - 1));
+		return lbm_enc_i((val->inputs >> (channel - 1)) & 1);
 	} else {
 		return lbm_enc_i(-1);
 	}
@@ -2730,6 +2743,7 @@ static lbm_value ext_esp_now_recv(lbm_value *args, lbm_uint argn) {
 
 	if (argn > 1 || (argn == 1 && !lbm_is_number(args[0]))) {
 		lbm_set_error_reason((char*)lbm_error_str_incorrect_arg);
+		return ENC_SYM_TERROR;
 	}
 
 	float timeout = -1.0;
@@ -2924,13 +2938,13 @@ static lbm_value ext_gpio_configure(lbm_value *args, lbm_uint argn) {
 	gpio_config_t gpconf = {0};
 
 	gpconf.pin_bit_mask = BIT64(pin);
-	gpconf.intr_type =  GPIO_FLOATING;
+	gpconf.intr_type = GPIO_INTR_DISABLE;
 
 	if (compare_symbol(name, &syms_vesc.pin_mode_out)) {
 		gpconf.mode = GPIO_MODE_INPUT_OUTPUT;
 		gpconf.pull_down_en = GPIO_PULLDOWN_DISABLE;
 		gpconf.pull_up_en = GPIO_PULLUP_DISABLE;
-	} else if (compare_symbol(GPIO_MODE_INPUT_OUTPUT_OD, &syms_vesc.pin_mode_od)) {
+	} else if (compare_symbol(name, &syms_vesc.pin_mode_od)) {
 		gpconf.mode = GPIO_MODE_INPUT_OUTPUT_OD;
 		gpconf.pull_down_en = GPIO_PULLDOWN_DISABLE;
 		gpconf.pull_up_en = GPIO_PULLUP_DISABLE;
@@ -3311,6 +3325,11 @@ static lbm_value ext_log_config_field(lbm_value *args, lbm_uint argn) {
 }
 
 static lbm_value log_send_fxx(bool is_64, lbm_value *args, lbm_uint argn) {
+	if (argn < 3) {
+		lbm_set_error_reason((char*)lbm_error_str_num_args);
+		return ENC_SYM_EERROR;
+	}
+
 	unsigned int arg_now = 0;
 
 	int can_id = -1;
@@ -3344,7 +3363,7 @@ static lbm_value log_send_fxx(bool is_64, lbm_value *args, lbm_uint argn) {
 				buffer_append_float32_auto(buffer, lbm_dec_as_float(args[arg_now]), &ind);
 			}
 			append_cnt++;
-			if (append_cnt >= append_max) {
+			if (append_cnt > append_max) {
 				mempools_free_packet_buffer(buffer);
 				return ENC_SYM_EERROR;
 			}
@@ -3359,7 +3378,7 @@ static lbm_value log_send_fxx(bool is_64, lbm_value *args, lbm_uint argn) {
 						buffer_append_float32_auto(buffer, lbm_dec_as_float(val), &ind);
 					}
 					append_cnt++;
-					if (append_cnt >= append_max) {
+					if (append_cnt > append_max) {
 						mempools_free_packet_buffer(buffer);
 						return ENC_SYM_EERROR;
 					}
