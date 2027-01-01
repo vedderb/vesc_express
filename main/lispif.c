@@ -548,6 +548,7 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 				commands_printf_lisp("Sleep:\t%u\t%f%%\n", num_sleep, (double)(100.0 * ((float)num_sleep / (float)tot_samples)));
 				commands_printf_lisp("Total:\t%u samples\n", tot_samples);
 			} else if (strncmp(str, ":env", 4) == 0) {
+				bool was_paused = lbm_get_eval_state_requested() == EVAL_CPS_STATE_PAUSED;
 				if (pause_eval(0, 1000)) {
 					lbm_value *glob_env = lbm_get_global_env();
 					char output[128];
@@ -561,15 +562,22 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 						}
 					}
 				}
+				if (!was_paused) {
+					lbm_continue_eval();
+				}
 			} else if (strncmp(str, ":ctxs", 5) == 0) {
 				commands_printf_lisp("****** Running contexts ******");
 				lbm_running_iterator(print_ctx_info, NULL, NULL);
 				commands_printf_lisp("****** Blocked contexts ******");
 				lbm_blocked_iterator(print_ctx_info, NULL, NULL);
 			} else if (strncmp(str, ":symbols", 8) == 0) {
+				bool was_paused = lbm_get_eval_state_requested() == EVAL_CPS_STATE_PAUSED;
 				if (pause_eval(0, 1000)) {
 					lbm_symrepr_name_iterator(sym_it);
 					commands_printf_lisp(" ");
+				}
+				if (!was_paused) {
+					lbm_continue_eval();
 				}
 			} else if (strncmp(str, ":reset", 6) == 0) {
 				lispif_unlock_lbm();
@@ -583,10 +591,13 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 			} else if (strncmp(str, ":continue", 9) == 0) {
 				lbm_continue_eval();
 			} else if (strncmp(str, ":undef", 6) == 0) {
+				bool was_paused = lbm_get_eval_state_requested() == EVAL_CPS_STATE_PAUSED;
 				if (pause_eval(30, 1000)) {
 					char *sym = str + 7;
 					commands_printf_lisp("undefining: %s", sym);
 					commands_printf_lisp("%s", lbm_undefine(sym) ? "Cleared bindings" : "No definition found");
+				}
+				if (!was_paused) {
 					lbm_continue_eval();
 				}
 			} else if (strncmp(str, ":verb", 5) == 0) {
@@ -682,7 +693,7 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 
 		if (offset_last == offset) {
 			buffer_append_int16(send_buffer, result_last, &send_ind);
-			reply_func(send_buffer, ind);
+			reply_func(send_buffer, send_ind);
 			break;
 		}
 
@@ -692,7 +703,7 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 			result_last = -1;
 			offset_last = -1;
 			buffer_append_int16(send_buffer, result_last, &send_ind);
-			reply_func(send_buffer, ind);
+			reply_func(send_buffer, send_ind);
 			break;
 		}
 
@@ -713,7 +724,7 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 					offset_last = -1;
 					buffer_append_int16(send_buffer, result_last, &send_ind);
 					commands_printf_lisp("Reader not closing");
-					reply_func(send_buffer, ind);
+					reply_func(send_buffer, send_ind);
 					break;
 				}
 			}
@@ -721,12 +732,13 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 			lispif_lock_lbm();
 
 			if (!pause_eval(30, 1000)) {
+				lbm_continue_eval();
 				lispif_unlock_lbm();
 				result_last = -3;
 				offset_last = -1;
 				buffer_append_int16(send_buffer, result_last, &send_ind);
 				commands_printf_lisp("Could not pause");
-				reply_func(send_buffer, ind);
+				reply_func(send_buffer, send_ind);
 				break;
 			}
 
@@ -734,12 +746,13 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 			string_tok_valid = true;
 
 			if (lbm_load_and_eval_program(&buffered_string_tok, "main-s") <= 0) {
+				lbm_continue_eval();
 				lispif_unlock_lbm();
 				result_last = -4;
 				offset_last = -1;
 				buffer_append_int16(send_buffer, result_last, &send_ind);
 				commands_printf_lisp("Could not start eval");
-				reply_func(send_buffer, ind);
+				reply_func(send_buffer, send_ind);
 				break;
 			}
 
@@ -751,7 +764,7 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 			result_last = -15;
 			buffer_append_int16(send_buffer, result_last, &send_ind);
 			commands_printf_lisp("Tokenizer Invalid");
-			reply_func(send_buffer, ind);
+			reply_func(send_buffer, send_ind);
 			break;
 		}
 
@@ -763,7 +776,7 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 			if (ch_res == CHANNEL_SUCCESS) {
 				ind++;
 				written++;
-				timeout = 0;
+				timeout = 1500;
 			} else if (ch_res == CHANNEL_READER_CLOSED) {
 				break;
 			} else {
