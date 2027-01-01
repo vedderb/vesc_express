@@ -116,6 +116,7 @@ set(COMPONENT_ADD_INCLUDEDIRS
 "config"
 "hwconf"
 "hwconf/devkits"
+"hwconf/jetfleet/jfbms32"
 "hwconf/tartan"
 "hwconf/trampa"
 "hwconf/trampa/bms_rb"
