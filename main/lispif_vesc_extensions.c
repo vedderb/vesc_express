@@ -85,7 +85,6 @@
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
-#include "driver/usb_serial_jtag.h"
 #include "nvs_flash.h"
 #include "esp_sleep.h"
 #include "soc/rtc.h"
@@ -101,10 +100,11 @@
 
 #include <math.h>
 #include <ctype.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <string.h>
 
-#if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S3 || defined(HW_USE_USB_CDC)
 	#define LBM_EVENTS_TASK_STACK_SIZE 1280
 #elif CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
 	#define LBM_EVENTS_TASK_STACK_SIZE 640
@@ -2061,6 +2061,23 @@ static void bms_cmd_handler(COMM_PACKET_ID cmd, int param1, int param2) {
 	}
 }
 
+static SemaphoreHandle_t rmsg_mutex;
+
+#ifdef HW_USE_USB_CDC
+static lbm_uint sym_event_usb_cdc_rx;
+static atomic_bool event_usb_cdc_rx_en;
+static lbm_cid usb_cdc_rx_notified = -1;
+
+static void enable_usb_cdc_rx_event(bool en) {
+	xSemaphoreTake(rmsg_mutex, portMAX_DELAY);
+	if (event_usb_cdc_rx_en != en) {
+		event_usb_cdc_rx_en = en;
+		usb_cdc_rx_notified = -1;
+	}
+	xSemaphoreGive(rmsg_mutex);
+}
+#endif
+
 static lbm_value ext_enable_event(lbm_value *args, lbm_uint argn) {
 	if (argn != 1 && argn != 2) {
 		return ENC_SYM_EERROR;
@@ -2091,6 +2108,10 @@ static lbm_value ext_enable_event(lbm_value *args, lbm_uint argn) {
 		event_esp_now_rx_en = en;
 	} else if (name == sym_event_ble_rx) {
 		event_ble_rx_en = en;
+#ifdef HW_USE_USB_CDC
+	} else if (name == sym_event_usb_cdc_rx) {
+		enable_usb_cdc_rx_event(en);
+#endif
 	} else if (name == sym_event_wifi_disconnect) {
 		event_wifi_disconnect_en = en;
 	} else if (name == sym_event_cmds_data_tx) {
@@ -3801,7 +3822,6 @@ typedef struct {
 } rmsg_state;
 
 static volatile bool event_task_running = false;
-static SemaphoreHandle_t rmsg_mutex;
 static volatile rmsg_state rmsg_slots[RMSG_SLOT_NUM];
 
 static void event_task(void *arg) {
@@ -3814,6 +3834,18 @@ static void event_task(void *arg) {
 				s->cid = -1;
 			}
 		}
+
+#ifdef HW_USE_USB_CDC
+		if (event_usb_cdc_rx_en) {
+			lbm_cid pid = lbm_get_event_handler_pid();
+			if (pid > 0 && pid != usb_cdc_rx_notified && comm_usb_cdc_available()) {
+				if (lbm_event_unboxed(lbm_enc_sym(sym_event_usb_cdc_rx))) {
+					usb_cdc_rx_notified = pid;
+				}
+			}
+		}
+#endif
+
 		xSemaphoreGive(rmsg_mutex);
 
 		vTaskDelay(1 / portTICK_PERIOD_MS);
@@ -4166,6 +4198,11 @@ static lbm_value ext_f_readline(lbm_value *args, lbm_uint argn) {
 	return res;
 }
 
+static bool is_buffer_index(lbm_value arg) {
+	lbm_type type = lbm_type_of_functional(arg);
+	return lbm_is_number(arg) && type != LBM_TYPE_FLOAT && type != LBM_TYPE_DOUBLE;
+}
+
 static bool write_buffer_range(lbm_value *args, lbm_uint argn, const uint8_t **data, size_t *len) {
 	const lbm_array_header_t *buf = lbm_dec_array_r(args[0]);
 	if (!buf || (buf->size && !buf->data)) {
@@ -4175,8 +4212,7 @@ static bool write_buffer_range(lbm_value *args, lbm_uint argn, const uint8_t **d
 	*data = (const uint8_t*)buf->data;
 	*len = buf->size;
 	for (lbm_uint i = 1;i < argn;i++) {
-		lbm_type type = lbm_type_of_functional(args[i]);
-		if (!lbm_is_number(args[i]) || type == LBM_TYPE_FLOAT || type == LBM_TYPE_DOUBLE) {
+		if (!is_buffer_index(args[i])) {
 			return false;
 		}
 
@@ -5415,6 +5451,91 @@ static lbm_value ext_get_imu_gyro_derot(lbm_value *args, lbm_uint argn) {
 	return imu_data;
 }
 
+// USB
+#if defined(HW_USE_USB_RAW) || defined(HW_USE_USB_CDC)
+// (usb-read buf [num [offset]]) and (usb-cdc-read buf [num [offset]])
+static lbm_value usb_read(lbm_value *args, lbm_uint argn,
+		unsigned int (*read_func)(uint8_t *data, unsigned int len)) {
+	LBM_CHECK_ARGN_RANGE(1, 3);
+
+	lbm_array_header_t *buf = lbm_dec_array_rw(args[0]);
+	if (!buf || (buf->size && !buf->data)) {
+		return ENC_SYM_TERROR;
+	}
+
+	for (lbm_uint i = 1;i < argn;i++) {
+		if (!is_buffer_index(args[i])) {
+			return ENC_SYM_TERROR;
+		}
+	}
+
+	uint64_t len = argn >= 2 ? lbm_dec_as_u64(args[1]) : buf->size;
+	uint64_t offset = argn >= 3 ? lbm_dec_as_u64(args[2]) : 0;
+	if (offset > buf->size || len > buf->size - offset) {
+		return ENC_SYM_EERROR;
+	}
+
+	unsigned int read = len ? read_func((uint8_t*)buf->data + offset, len) : 0;
+	return lbm_enc_i(read);
+}
+
+// (usb-write buf [offset [length]]) and (usb-cdc-write buf [offset [length]])
+static lbm_value usb_write(lbm_value *args, lbm_uint argn,
+		unsigned int (*write_func)(const uint8_t *data, unsigned int len)) {
+	LBM_CHECK_ARGN_RANGE(1, 3);
+
+	const uint8_t *data;
+	size_t len;
+	if (!write_buffer_range(args, argn, &data, &len)) {
+		return ENC_SYM_TERROR;
+	}
+
+	unsigned int written = len ? write_func(data, len) : 0;
+	return lbm_enc_i(written);
+}
+#endif
+
+#ifdef HW_USE_USB_RAW
+static lbm_value ext_usb_read(lbm_value *args, lbm_uint argn) {
+	return usb_read(args, argn, comm_usb_read_raw);
+}
+
+static lbm_value ext_usb_write(lbm_value *args, lbm_uint argn) {
+	return usb_write(args, argn, comm_usb_write_raw);
+}
+
+static lbm_value ext_usb_use_vesc(lbm_value *args, lbm_uint argn) {
+	LBM_CHECK_ARGN(1);
+
+	if (!is_symbol_true_false(args[0])) {
+		return ENC_SYM_TERROR;
+	}
+
+	comm_usb_use_vesc_decoder(lbm_is_symbol_true(args[0]));
+	return ENC_SYM_TRUE;
+}
+#endif
+
+#ifdef HW_USE_USB_CDC
+static lbm_value ext_usb_cdc_read(lbm_value *args, lbm_uint argn) {
+	if (!event_usb_cdc_rx_en) {
+		return usb_read(args, argn, comm_usb_cdc_read);
+	}
+
+	xSemaphoreTake(rmsg_mutex, portMAX_DELAY);
+	lbm_value res = usb_read(args, argn, comm_usb_cdc_read);
+	if (lbm_is_number(res) && lbm_dec_as_i32(res) > 0) {
+		usb_cdc_rx_notified = -1;
+	}
+	xSemaphoreGive(rmsg_mutex);
+	return res;
+}
+
+static lbm_value ext_usb_cdc_write(lbm_value *args, lbm_uint argn) {
+	return usb_write(args, argn, comm_usb_cdc_write);
+}
+#endif
+
 // UART
 static SemaphoreHandle_t m_uart_mutex;
 static bool uart_mutex_init_done = false;
@@ -6315,7 +6436,7 @@ static lbm_value ext_connected_ble(lbm_value *args, lbm_uint argn) {
 static lbm_value ext_connected_usb(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
 	#if SOC_USB_SERIAL_JTAG_SUPPORTED
-	return usb_serial_jtag_is_connected() ? ENC_SYM_TRUE : ENC_SYM_NIL;
+	return comm_usb_is_connected() ? ENC_SYM_TRUE : ENC_SYM_NIL;
 	#else
 	return ENC_SYM_NIL;
 	#endif
@@ -7069,6 +7190,9 @@ void lispif_load_vesc_extensions(bool main_found) {
 		lbm_add_symbol_const("hw-express", &sym_hw_express);
 		lbm_add_symbol_const("size", &sym_size);
 		lispif_events_load_symbols();
+#ifdef HW_USE_USB_CDC
+		lbm_add_symbol_const("event-usb-cdc-rx", &sym_event_usb_cdc_rx);
+#endif
 
 		// Various commands
 		lbm_add_extension("print", ext_print);
@@ -7301,6 +7425,18 @@ void lispif_load_vesc_extensions(bool main_found) {
 		lbm_add_extension("get-imu-acc-derot", ext_get_imu_acc_derot);
 		lbm_add_extension("get-imu-gyro-derot", ext_get_imu_gyro_derot);
 
+		// USB
+#ifdef HW_USE_USB_RAW
+		lbm_add_extension("usb-read", ext_usb_read);
+		lbm_add_extension("usb-write", ext_usb_write);
+		lbm_add_extension("usb-use-vesc", ext_usb_use_vesc);
+#endif
+
+#ifdef HW_USE_USB_CDC
+		lbm_add_extension("usb-cdc-read", ext_usb_cdc_read);
+		lbm_add_extension("usb-cdc-write", ext_usb_cdc_write);
+#endif
+
 		// UART
 		lbm_add_extension("uart-select", ext_uart_select);
 		lbm_add_extension("uart-start", ext_uart_start);
@@ -7385,9 +7521,24 @@ void lispif_load_vesc_extensions(bool main_found) {
 	lbm_set_dynamic_load_callback(dynamic_loader);
 }
 
+#if defined(HW_USE_USB_RAW) || defined(HW_USE_USB_CDC)
+void lispif_reset_usb(void) {
+#ifdef HW_USE_USB_CDC
+	if (event_task_running) {
+		enable_usb_cdc_rx_event(false);
+	}
+#endif
+	comm_usb_reset_raw();
+}
+#endif
+
 void lispif_disable_all_events(void) {
 	if (event_task_running) {
 		xSemaphoreTake(rmsg_mutex, portMAX_DELAY);
+#ifdef HW_USE_USB_CDC
+		event_usb_cdc_rx_en = false;
+		usb_cdc_rx_notified = -1;
+#endif
 		for (int i = 0;i < RMSG_SLOT_NUM;i++) {
 			rmsg_slots[i].cid = -1;
 			rmsg_slots[i].timeout_secs = -1.0;

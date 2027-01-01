@@ -39,6 +39,9 @@ void lispif_task_wdt_set(bool panic, uint32_t timeout_ms);
 void lispif_stop_lib(void);
 bool lispif_restart(bool print, bool load_code);
 void lispif_disable_all_events(void);
+#if defined(HW_USE_USB_RAW) || defined(HW_USE_USB_CDC)
+void lispif_reset_usb(void);
+#endif
 void lispif_free(void *ptr);
 void lispif_process_cmd(unsigned char *data, unsigned int len,
 		void(*reply_func)(unsigned char *data, unsigned int len));
