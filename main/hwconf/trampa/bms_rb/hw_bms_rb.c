@@ -201,7 +201,7 @@ static lbm_value ext_bms_init(lbm_value *args, lbm_uint argn) {
 
 	gpconf.pin_bit_mask = BIT(PIN_OUT_EN) | BIT(PIN_CHG_EN) | BIT(PIN_PCHG_EN) |
 			BIT(PIN_CAN_STB) | BIT(PIN_PSW_EN);
-	gpconf.intr_type =  GPIO_FLOATING;
+	gpconf.intr_type =  GPIO_INTR_DISABLE;
 	gpconf.mode = GPIO_MODE_INPUT_OUTPUT;
 	gpconf.pull_down_en = GPIO_PULLDOWN_DISABLE;
 	gpconf.pull_up_en = GPIO_PULLUP_DISABLE;
@@ -216,7 +216,7 @@ static lbm_value ext_bms_init(lbm_value *args, lbm_uint argn) {
 	// Inputs
 
 	gpconf.pin_bit_mask = BIT(PIN_ENABLE);
-	gpconf.intr_type =  GPIO_FLOATING;
+	gpconf.intr_type =  GPIO_INTR_DISABLE;
 	gpconf.mode = GPIO_MODE_INPUT;
 	gpconf.pull_down_en = GPIO_PULLDOWN_DISABLE;
 	gpconf.pull_up_en = GPIO_PULLUP_DISABLE;
@@ -224,7 +224,7 @@ static lbm_value ext_bms_init(lbm_value *args, lbm_uint argn) {
 
 	// Toggle boot high
 	gpconf.pin_bit_mask = BIT(PIN_BOOT);
-	gpconf.intr_type =  GPIO_FLOATING;
+	gpconf.intr_type =  GPIO_INTR_DISABLE;
 	gpconf.mode = GPIO_MODE_INPUT_OUTPUT;
 	gpconf.pull_down_en = GPIO_PULLDOWN_DISABLE;
 	gpconf.pull_up_en = GPIO_PULLUP_DISABLE;

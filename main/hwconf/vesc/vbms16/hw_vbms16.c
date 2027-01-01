@@ -1328,7 +1328,7 @@ void hw_init(void) {
 	gpio_set_level(PIN_COM_EN, 1);
 
 	gpconf.pin_bit_mask = BIT(PIN_PCHG_EN) | BIT(PIN_COM_EN);
-	gpconf.intr_type    = GPIO_FLOATING;
+	gpconf.intr_type    = GPIO_INTR_DISABLE;
 	gpconf.mode         = GPIO_MODE_INPUT_OUTPUT;
 	gpconf.pull_down_en = GPIO_PULLDOWN_DISABLE;
 	gpconf.pull_up_en   = GPIO_PULLUP_DISABLE;
@@ -1338,7 +1338,7 @@ void hw_init(void) {
 	gpio_set_level(PIN_COM_EN, 1);
 
 	gpconf.pin_bit_mask = BIT(PIN_ENABLE);
-	gpconf.intr_type    = GPIO_FLOATING;
+	gpconf.intr_type    = GPIO_INTR_DISABLE;
 	gpconf.mode         = GPIO_MODE_INPUT;
 	gpconf.pull_down_en = GPIO_PULLDOWN_DISABLE;
 	gpconf.pull_up_en   = GPIO_PULLUP_DISABLE;
