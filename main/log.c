@@ -22,9 +22,7 @@
 #include "nmea.h"
 
 #include "esp_vfs_fat.h"
-#ifdef HW_INTERNAL_FS
 #include "esp_spiffs.h"
-#endif
 #include "sdmmc_cmd.h"
 #include "soc/soc_caps.h"
 #if SOC_SDMMC_HOST_SUPPORTED
@@ -68,9 +66,6 @@ static bool m_spi_bus_initialized = false;
 static sd_pwr_ctrl_handle_t m_sd_power = NULL;
 #endif
 static spi_nand_flash_device_t *nand_flash_device_handle = 0;
-#ifdef HW_INTERNAL_FS
-static bool m_storage_mounted = false;
-#endif
 
 static volatile log_header m_headers[LOG_MAX_FIELDS];
 
@@ -468,11 +463,9 @@ void log_unmount_nand_flash (void) {
 	}
 }
 
-#ifdef HW_INTERNAL_FS
 void log_unmount_storage(void) {
-	if (m_storage_mounted) {
+	if (esp_spiffs_mounted("storage")) {
 		esp_vfs_spiffs_unregister("storage");
-		m_storage_mounted = false;
 	}
 }
 
@@ -489,20 +482,14 @@ esp_err_t log_mount_storage(void) {
 	esp_err_t ret = esp_vfs_spiffs_register(&conf);
 	if (ret == ESP_OK) {
 		file_basepath = "/storage/";
-		m_storage_mounted = true;
 	}
 
 	return ret;
 }
 
 esp_err_t log_storage_info(size_t *total, size_t *used) {
-	if (!m_storage_mounted) {
-		return ESP_ERR_INVALID_STATE;
-	}
-
 	return esp_spiffs_info("storage", total, used);
 }
-#endif
 
 bool log_init(void) {
 	for (int i = 0;i < LOG_MAX_FIELDS;i++) {
