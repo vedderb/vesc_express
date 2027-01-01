@@ -447,6 +447,9 @@ static lbm_value ext_set_print_prefix(lbm_value *args, lbm_uint argn) {
 	}
 
 	const char *string = lbm_dec_str(args[0]);
+	if (!string) {
+		return ENC_SYM_TERROR;
+	}
 	strncpy(print_prefix, string, sizeof(print_prefix) - 1);
 
 	return ENC_SYM_TRUE;
@@ -460,6 +463,9 @@ static lbm_value ext_set_fw_name(lbm_value *args, lbm_uint argn) {
 	}
 
 	const char *string = lbm_dec_str(args[0]);
+	if (!string) {
+		return ENC_SYM_TERROR;
+	}
 	strncpy(fw_name, string, sizeof(fw_name) - 1);
 
 	return ENC_SYM_TRUE;
@@ -5518,9 +5524,10 @@ static lbm_value ext_uart_stop(lbm_value *args, lbm_uint argn) {
 			uart_driver_delete(m_uart_selected);
 		}
 		xSemaphoreGive(m_uart_mutex);
+
+		m_uart_started[m_uart_selected] = false;
 	}
 
-	m_uart_started[m_uart_selected] = false;
 	m_uart_selected = -1;
 
 	return ENC_SYM_TRUE;
@@ -6650,7 +6657,7 @@ lbm_value ext_image_save(lbm_value *args, lbm_uint argn) {
 	if (lbm_get_symbol_by_name("main", &main_sym)) {
 		lbm_value binding;
 		if (lbm_global_env_lookup(&binding, lbm_enc_sym(main_sym))) {
-			if (lbm_is_cons(binding) && lbm_car(binding) == ENC_SYM_CLOSURE) {
+			if ((lbm_is_cons(binding) && lbm_car(binding) == ENC_SYM_CLOSURE) || lbm_is_bytecode(binding)) {
 				goto image_has_main;
 			}
 		}

@@ -22,31 +22,38 @@
 #include "driver/gpio.h"
 #include "utils.h"
 #include "soc/gpio_reg.h"
+#include "soc/soc_caps.h"
 
 // Software SPI
 
 #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S3
-	#define SET_PIN(pin) 			(GPIO.out_w1ts = 1 << (pin))
-	#define CLEAR_PIN(pin) 			(GPIO.out_w1tc = 1 << (pin))
-	#define READ_PIN(pin)			((GPIO.in >> (pin)) & 0x1)
+	#define GPIO_OUT_SET			GPIO.out_w1ts
+	#define GPIO_OUT_CLR			GPIO.out_w1tc
+	// GPIO.in only covers GPIO 0..31
+	#define READ_PIN(pin)			((pin) < 32 ? ((GPIO.in >> (pin)) & 0x1) : gpio_get_level(pin))
 #elif CONFIG_IDF_TARGET_ESP32C3
-	#define SET_PIN(pin) 			(GPIO.out_w1ts.val = 1 << (pin))
-	#define CLEAR_PIN(pin) 			(GPIO.out_w1tc.val = 1 << (pin))
+	#define GPIO_OUT_SET			GPIO.out_w1ts.val
+	#define GPIO_OUT_CLR			GPIO.out_w1tc.val
 	#define READ_PIN(pin)			((GPIO.in.data >> (pin)) & 0x1)
-#elif CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32P4
-	#define SET_PIN(pin) 			(GPIO.out_w1ts.val = 1 << (pin))
-	#define CLEAR_PIN(pin) 			(GPIO.out_w1tc.val = 1 << (pin))
+#elif CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
+	#define GPIO_OUT_SET			GPIO.out_w1ts.val
+	#define GPIO_OUT_CLR			GPIO.out_w1tc.val
 	#define READ_PIN(pin)			gpio_get_level(pin)
-#elif CONFIG_IDF_TARGET_ESP32S31
-	#define SET_PIN(pin) ((pin) < 32 ? \
-		(GPIO.out_w1ts.val = 1U << (pin)) : \
-		(GPIO.out1_w1ts.val = 1U << ((pin) - 32)))
-	#define CLEAR_PIN(pin) ((pin) < 32 ? \
-		(GPIO.out_w1tc.val = 1U << (pin)) : \
-		(GPIO.out1_w1tc.val = 1U << ((pin) - 32)))
-	#define READ_PIN(pin) gpio_get_level(pin)
 #else
 	#error "Unsupported target"
+#endif
+
+// GPIO 32 and up are in the second output bank (out1_*)
+#if SOC_GPIO_PIN_COUNT > 32
+	#define SET_PIN(pin) ((pin) < 32 ? \
+		(GPIO_OUT_SET = 1U << (pin)) : \
+		(GPIO.out1_w1ts.val = 1U << ((pin) - 32)))
+	#define CLEAR_PIN(pin) ((pin) < 32 ? \
+		(GPIO_OUT_CLR = 1U << (pin)) : \
+		(GPIO.out1_w1tc.val = 1U << ((pin) - 32)))
+#else
+	#define SET_PIN(pin) 			(GPIO_OUT_SET = 1U << (pin))
+	#define CLEAR_PIN(pin) 			(GPIO_OUT_CLR = 1U << (pin))
 #endif
 #define WRITE_PIN(pin, level)	{if (level) SET_PIN(pin); else CLEAR_PIN(pin);}
 

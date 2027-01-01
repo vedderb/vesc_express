@@ -22,6 +22,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
 
 #include "comm_usb.h"
 #include "freertos/FreeRTOS.h"
@@ -57,6 +59,7 @@
 #include "log.h"
 #include "nmea.h"
 #include "lispif.h"
+#include "lbm_bc_format.h"
 #include "flash_helper.h"
 #include "bms.h"
 #include "imu.h"
@@ -289,6 +292,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		}
 
 		buffer_append_uint32(send_buffer, main_calc_hw_crc(), &ind);
+		send_buffer[ind++] = LBM_BC_FORMAT_VERSION;
 
 		reply_func(send_buffer, ind);
 	} break;
@@ -523,7 +527,8 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		int path_len = strlen(path);
 		ind += path_len + 1;
 		char *from = (char*)data + ind;
-		ind += strlen(from);
+		ind += strlen(from) + 1;
+		bool send_space = ind < len && data[ind];
 
 		uint8_t *send_buffer_global = mempools_get_packet_buffer();
 
@@ -592,6 +597,25 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		reply_func(send_buffer_global, ind);
 		mempools_free_packet_buffer(send_buffer_global);
+
+		// In a packet of its own, as the first time can take seconds when the free clusters have to be counted
+		if (send_space) {
+			char basepath[strlen(file_basepath) + 1];
+			strcpy(basepath, file_basepath);
+			basepath[strlen(file_basepath) - 1] = '\0';
+
+			uint64_t total = 0;
+			uint64_t free = 0;
+			if (esp_vfs_fat_info(basepath, &total, &free) == ESP_OK) {
+				uint8_t send_buffer[10];
+				ind = 0;
+				send_buffer[ind++] = packet_id;
+				send_buffer[ind++] = 2; // Free and total space in kB instead of files
+				buffer_append_uint32(send_buffer, free / 1024, &ind);
+				buffer_append_uint32(send_buffer, total / 1024, &ind);
+				reply_func(send_buffer, ind);
+			}
+		}
 	} break;
 
 	case COMM_FILE_READ: {
@@ -719,28 +743,39 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 			f_last = fopen(path_full, "w");
 			f_last_offset = 0;
+
+#if CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
+			// The default buffer is so small that every sector is written to the card on its own
+			static EXT_RAM_BSS_ATTR char f_buffer[8192];
+			if (f_last) {
+				setvbuf(f_last, f_buffer, _IOFBF, sizeof(f_buffer));
+			}
+#endif
 		}
 
-		if (f_last) {
-			if (f_last_offset == offset) {
-				ok = (len - ind) == fwrite(data + ind, 1, len - ind, f_last);
-				if (ok) {
-					f_last_offset += len - ind;
-				} else {
-					fclose(f_last);
-					f_last = 0;
-				}
+		if (f_last && f_last_offset == offset) {
+			ok = (len - ind) == fwrite(data + ind, 1, len - ind, f_last);
+			if (ok) {
+				f_last_offset += len - ind;
 			} else {
-				// This was probably a retry if this is true, although that is not a safe assumption
-				if (f_last_offset - (len - ind) == offset) {
-					ok = true;
-				}
+				fclose(f_last);
+				f_last = 0;
 			}
+		} else if (offset > 0 && f_last_offset - (len - ind) == offset) {
+			// This was probably a retry, although that is not a safe assumption. The
+			// file is already closed if it was the last chunk.
+			ok = true;
 		}
 
 		if (f_last && f_last_offset == size) {
+			ok = fflush(f_last) == 0;
 			fclose(f_last);
 			f_last = 0;
+
+			// Without this, a retry would be reported as written
+			if (!ok) {
+				f_last_offset = 0;
+			}
 		}
 
 		ind = 0;
@@ -761,10 +796,14 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		strcpy(path_full, file_basepath);
 		strcat(path_full, path);
 
+		// It is there already on a retry, when only the reply was lost
+		struct stat st;
+		bool ok = mkdir(path_full, 0775) == 0 || (stat(path_full, &st) == 0 && S_ISDIR(st.st_mode));
+
 		ind = 0;
 		uint8_t send_buffer[50];
 		send_buffer[ind++] = packet_id;
-		send_buffer[ind++] = mkdir(path_full, 0775) == 0;
+		send_buffer[ind++] = ok;
 		reply_func(send_buffer, ind);
 	} break;
 
@@ -778,10 +817,14 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		strcpy(path_full, file_basepath);
 		strcat(path_full, path);
 
+		// It is gone already on a retry, when only the reply was lost
+		struct stat st;
+		bool ok = (stat(path_full, &st) != 0 && errno == ENOENT) || utils_rmtree(path_full);
+
 		ind = 0;
 		uint8_t send_buffer[50];
 		send_buffer[ind++] = packet_id;
-		send_buffer[ind++] = utils_rmtree(path_full);
+		send_buffer[ind++] = ok;
 		reply_func(send_buffer, ind);
 	} break;
 
@@ -1214,7 +1257,7 @@ int commands_printf_lisp(const char* format, ...) {
 
 	print_buffer[0] = COMM_LISP_PRINT;
 	int offset = 1;
-	size_t prefix_len = sprintf(print_buffer + offset, lispif_print_prefix(), "%s");
+	size_t prefix_len = sprintf(print_buffer + offset, "%s", lispif_print_prefix());
 	offset += prefix_len;
 
 	len = vsnprintf(

@@ -21,6 +21,7 @@ HEADER = struct.Struct("<4sII")
 ENTRY = struct.Struct("<iiIIII")
 MAJOR = {"motorway", "trunk", "primary", "secondary", "tertiary"}
 CLOSED = {"abandoned", "construction", "disused", "planned", "proposed", "razed"}
+NOT_A_WAY = {"corridor", "platform", "rest_area", "services"}
 
 def project(lon, lat):
     lat = max(-85.05112878, min(85.05112878, lat))
@@ -64,7 +65,11 @@ class Roads(osmium.SimpleHandler):
 
     def way(self, way):
         highway = way.tags["highway"].removesuffix("_link")
-        if highway in CLOSED or way.tags.get("area") == "yes":
+        if highway in CLOSED or highway in NOT_A_WAY or way.tags.get("area") == "yes":
+            return
+        # Pavements and crossings end up on top of the street. The ones for bicycles connect the cycle paths.
+        bicycles = way.tags.get("bicycle") in {"yes", "designated"}
+        if highway in {"footway", "path"} and way.tags.get(highway) in {"sidewalk", "crossing"} and not bicycles:
             return
         nodes = [project(n.lon, n.lat) for n in way.nodes if n.location.valid()]
         if len(nodes) < 2 or len(nodes) != len(way.nodes):

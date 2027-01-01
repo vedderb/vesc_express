@@ -42,6 +42,7 @@ set(COMPONENT_SRCS
 "lispBM/src/extensions.c"
 "lispBM/src/lispbm.c"
 "lispBM/src/eval_cps.c"
+"lispBM/src/eval_bc.c"
 "lispBM/platform/freertos/src/platform_mutex.c"
 "lispBM/platform/freertos/src/platform_timestamp.c"
 "lispBM/src/lbm_channel.c"
@@ -74,6 +75,7 @@ set(COMPONENT_SRCS
 "touch/lispif_touch_extensions.c"
 "touch/touch_cst836u.c"
 "touch/touch_axs5106.c"
+"touch/touch_ft6x36.c"
 
 "display/lispif_disp_extensions.c"
 "display/disp_sh8501b.c"
@@ -138,6 +140,7 @@ set(COMPONENT_ADD_INCLUDEDIRS
 "hwconf/vesc/vbms_inf_sat"
 "hwconf/vesc/vbms_inf_mas"
 "hwconf/seeed"
+"hwconf/lilygo"
 
 "lispBM"
 "lispBM/include"
@@ -158,6 +161,30 @@ set(COMPONENT_ADD_INCLUDEDIRS
 idf_component_register(SRCS ${COMPONENT_SRCS}
     INCLUDE_DIRS ${COMPONENT_ADD_INCLUDEDIRS}
 )
+
+# Boards with 4 MB flash are built with -Os. Without -O2 here interpreted code takes 30 % longer there, and sending
+# images to displays more than twice as long. The VM in eval_bc.c sets its own level.
+# The C6 with 4 MB flash has no space for this.
+if(NOT CONFIG_IDF_TARGET_ESP32C6)
+    file(GLOB display_drivers RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "display/disp_*.c")
+    set_source_files_properties(
+        "lispBM/src/env.c"
+        "lispBM/src/eval_bc.c"
+        "lispBM/src/eval_cps.c"
+        "lispBM/src/extensions.c"
+        "lispBM/src/fundamental.c"
+        "lispBM/src/heap.c"
+        "lispBM/src/lbm_memory.c"
+        "lispBM/src/stack.c"
+        "lispBM/src/symrepr.c"
+        "lispBM/src/extensions/display_extensions.c"
+        "lispBM/utils/tinygfx.c"
+        "lispBM/utils/tjpgd.c"
+        ${display_drivers}
+        PROPERTIES COMPILE_OPTIONS "-O2")
+endif()
+
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
 
 # Used by lispif_vesc_extensions.c to fix ESP-NOW
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=ieee80211_post_hmac_tx")
@@ -193,6 +220,7 @@ add_compile_definitions(
     LBM_USE_TIME_QUOTA
     LBM_USE_ERROR_LINENO
     LBM_USE_MACRO_REST_ARGS
+    LBM_USE_BYTECODE
 )
 
 if((DEFINED ENV{HW_SRC}) OR (DEFINED ENV{HW_HEADER}))
