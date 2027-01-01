@@ -158,6 +158,9 @@ idf_component_register(SRCS ${COMPONENT_SRCS}
     INCLUDE_DIRS ${COMPONENT_ADD_INCLUDEDIRS}
 )
 
+# Used by lispif_vesc_extensions.c to fix ESP-NOW
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=ieee80211_post_hmac_tx")
+
 if(CONFIG_BT_NIMBLE_ENABLED)
     idf_component_get_property(bt_dir bt COMPONENT_DIR)
     target_include_directories(${COMPONENT_LIB} PRIVATE

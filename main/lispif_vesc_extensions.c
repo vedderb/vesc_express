@@ -78,6 +78,7 @@
 #if CONFIG_ESP_WIFI_ENABLED && !CONFIG_IDF_TARGET_ESP32P4
 #include "esp_now.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "esp_crc.h"
 #endif
 #include "driver/i2c_master.h"
@@ -2343,6 +2344,19 @@ static void esp_rx_fun(void *arg) {
 
 		free(data.data);
 	}
+}
+
+// The Wi-Fi library adds ESP-NOW frames to its TX queue without taking its lock, which can
+// break the queue and stop all sending until a restart. Take the lock here.
+// See https://github.com/espressif/esp-idf/issues/19405
+extern SemaphoreHandle_t g_wifi_global_lock;
+int __real_ieee80211_post_hmac_tx(void *eb);
+
+int __wrap_ieee80211_post_hmac_tx(void *eb) {
+	xSemaphoreTakeRecursive(g_wifi_global_lock, portMAX_DELAY);
+	int res = __real_ieee80211_post_hmac_tx(eb);
+	xSemaphoreGiveRecursive(g_wifi_global_lock);
+	return res;
 }
 
 static void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
