@@ -193,12 +193,8 @@ void app_main(void) {
 	HW_POST_LISPIF_HOOK();
 #endif
 
-#ifndef HW_NO_UART
-#ifdef HW_UART_COMM
+#if !defined(HW_NO_UART) && defined(HW_UART_COMM)
 	comm_uart_init(UART_TX, UART_RX, UART_NUM, UART_BAUDRATE);
-#else
-	ublox_init(false, 500, UART_NUM, UART_RX, UART_TX);
-#endif
 #endif
 
 	terminal_register_command_callback(
@@ -245,6 +241,27 @@ void main_store_backup_data(void) {
 	nvs_set_blob(my_handle, "backup", (void*)&backup, sizeof(backup_data));
 	nvs_commit(my_handle);
 	nvs_close(my_handle);
+}
+
+#if !defined(HW_NO_UART) && !defined(HW_UART_COMM)
+static void gnss_start_task(void *arg) {
+	(void)arg;
+	ublox_init(false, 500, UART_NUM, UART_RX, UART_TX);
+	vTaskDelete(NULL);
+}
+#endif
+
+void main_start_gnss(void) {
+#if !defined(HW_NO_UART) && !defined(HW_UART_COMM)
+	bool uart_used = false;
+	for (int i = 0;i < UART_NUM_MAX;i++) {
+		uart_used |= uart_is_driver_installed(i);
+	}
+
+	if (nmea_get_state()->gga_cnt == 0 && !uart_used) {
+		xTaskCreatePinnedToCore(gnss_start_task, "GNSS Start", 2048, NULL, 7, NULL, tskNO_AFFINITY);
+	}
+#endif
 }
 
 bool main_init_done(void) {

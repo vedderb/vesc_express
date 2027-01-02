@@ -20,6 +20,7 @@
 #include "log.h"
 #include "conf_general.h"
 #include "nmea.h"
+#include "main.h"
 
 #include "esp_vfs_fat.h"
 #include "esp_spiffs.h"
@@ -605,6 +606,10 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 		m_append_time = data[ind++];
 		m_append_gnss = data[ind++];
 		m_append_gnss_time = data[ind++];
+
+		if (m_append_gnss || m_append_gnss_time) {
+			main_start_gnss();
+		}
 	} break;
 
 	case COMM_LOG_STOP: {
