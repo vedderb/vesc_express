@@ -24,6 +24,7 @@
 #include "freertos/task.h"
 #include "driver/uart.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
@@ -42,7 +43,6 @@
 // Private types
 typedef struct {
 	uint8_t line[LINE_BUFFER_SIZE];
-	uint8_t ubx[UBX_BUFFER_SIZE];
 	int line_pos;
 	int ubx_pos;
 	uint8_t ubx_class;
@@ -61,6 +61,7 @@ static bool m_print_next_nav_sat = false;
 static bool m_print_next_mon_ver = false;
 static bool m_print_next_cfg_gnss = false;
 static decoder_state m_decoder_state;
+static uint8_t *m_ubx_buffer = 0; // Owned by rx_task
 static SemaphoreHandle_t wait_sem;
 static volatile bool wait_was_ack;
 static volatile bool m_init_ok = false;
@@ -124,8 +125,9 @@ static void(*rx_gnss)(ubx_cfg_gnss *gnss) = 0;
 
 static void rx_task(void *arg) {
 	reset_decoder_state();
+	m_ubx_buffer = malloc(UBX_BUFFER_SIZE);
 
-	while (!should_terminate) {
+	while (!should_terminate && m_ubx_buffer) {
 		if (!uart_is_driver_installed(m_uart_num)) {
 			break;
 		}
@@ -137,6 +139,8 @@ static void rx_task(void *arg) {
 		}
 	}
 
+	free(m_ubx_buffer);
+	m_ubx_buffer = 0;
 	thd_rx_is_running = false;
 	vTaskDelete(NULL);
 }
@@ -1039,9 +1043,11 @@ static void proc_byte(uint8_t ch) {
 			m_decoder_state.ubx_len |= ch << 8;
 			m_decoder_state.ubx_ck_a += ch;
 			m_decoder_state.ubx_ck_b += m_decoder_state.ubx_ck_a;
-			m_decoder_state.ubx_pos++;
+			if (m_decoder_state.ubx_len <= UBX_BUFFER_SIZE) {
+				m_decoder_state.ubx_pos++;
+			}
 		} else if ((m_decoder_state.ubx_pos - 6) < m_decoder_state.ubx_len) {
-			m_decoder_state.ubx[m_decoder_state.ubx_pos - 6] = ch;
+			m_ubx_buffer[m_decoder_state.ubx_pos - 6] = ch;
 			m_decoder_state.ubx_ck_a += ch;
 			m_decoder_state.ubx_ck_b += m_decoder_state.ubx_ck_a;
 			m_decoder_state.ubx_pos++;
@@ -1052,7 +1058,7 @@ static void proc_byte(uint8_t ch) {
 		} else if ((m_decoder_state.ubx_pos - 6) == (m_decoder_state.ubx_len + 1)) {
 			if (ch == m_decoder_state.ubx_ck_b) {
 				ubx_decode(m_decoder_state.ubx_class, m_decoder_state.ubx_id,
-						m_decoder_state.ubx, m_decoder_state.ubx_len);
+						m_ubx_buffer, m_decoder_state.ubx_len);
 				m_decoder_state.ubx_pos = 0;
 			}
 		}
@@ -1122,7 +1128,11 @@ static void ubx_terminal_cmd_poll(int argc, const char **argv) {
 }
 
 static void ubx_encode_send(uint8_t class, uint8_t id, uint8_t *msg, int len) {
-	static uint8_t ubx[UBX_BUFFER_SIZE];
+	uint8_t *ubx = malloc(len + 8); // Header, payload and checksum
+	if (!ubx) {
+		return;
+	}
+
 	int ind = 0;
 	uint8_t ck_a = 0;
 	uint8_t ck_b = 0;
@@ -1161,6 +1171,7 @@ static void ubx_encode_send(uint8_t class, uint8_t id, uint8_t *msg, int len) {
 	ubx[ind++] = ck_b;
 
 	ublox_send(ubx, ind);
+	free(ubx);
 }
 
 /**
@@ -1500,48 +1511,57 @@ static void ubx_decode_nak(uint8_t *msg, int len) {
 static void ubx_decode_rawx(uint8_t *msg, int len) {
 	(void)len;
 
-	static ubx_rxm_rawx raw;
-	int ind = 0;
-	uint32_t flags;
-
-	raw.rcv_tow = ubx_get_R8(msg, &ind);
-	raw.week = ubx_get_U2(msg, &ind);
-	raw.leaps = ubx_get_I1(msg, &ind);
-	raw.num_meas = ubx_get_U1(msg, &ind);
-	flags = ubx_get_X1(msg, &ind);
-	raw.leap_sec = flags & 0x01;
-	raw.clk_reset = flags & 0x02;
-
-	ind = 16;
-
-	if (raw.num_meas > 40) {
-		commands_printf("Too many raw measurements to store in buffer: %d\n", raw.num_meas);
+	if (!rx_rawx && !m_print_next_rawx) {
 		return;
 	}
 
-	for (int i = 0;i < raw.num_meas;i++) {
-		raw.obs[i].pr_mes = ubx_get_R8(msg, &ind);
-		raw.obs[i].cp_mes = ubx_get_R8(msg, &ind);
-		raw.obs[i].do_mes = ubx_get_R4(msg, &ind);
-		raw.obs[i].gnss_id = ubx_get_U1(msg, &ind);
-		raw.obs[i].sv_id = ubx_get_U1(msg, &ind);
+	ubx_rxm_rawx *raw = calloc(1, sizeof(ubx_rxm_rawx));
+	if (!raw) {
+		return;
+	}
+
+	int ind = 0;
+	uint32_t flags;
+
+	raw->rcv_tow = ubx_get_R8(msg, &ind);
+	raw->week = ubx_get_U2(msg, &ind);
+	raw->leaps = ubx_get_I1(msg, &ind);
+	raw->num_meas = ubx_get_U1(msg, &ind);
+	flags = ubx_get_X1(msg, &ind);
+	raw->leap_sec = flags & 0x01;
+	raw->clk_reset = flags & 0x02;
+
+	ind = 16;
+
+	if (raw->num_meas > 32) {
+		commands_printf("Too many raw measurements to store in buffer: %d\n", raw->num_meas);
+		free(raw);
+		return;
+	}
+
+	for (int i = 0;i < raw->num_meas;i++) {
+		raw->obs[i].pr_mes = ubx_get_R8(msg, &ind);
+		raw->obs[i].cp_mes = ubx_get_R8(msg, &ind);
+		raw->obs[i].do_mes = ubx_get_R4(msg, &ind);
+		raw->obs[i].gnss_id = ubx_get_U1(msg, &ind);
+		raw->obs[i].sv_id = ubx_get_U1(msg, &ind);
 		ind += 1;
-		raw.obs[i].freq_id = ubx_get_U1(msg, &ind);
-		raw.obs[i].locktime = ubx_get_U2(msg, &ind);
-		raw.obs[i].cno = ubx_get_U1(msg, &ind);
-		raw.obs[i].pr_stdev = ubx_get_X1(msg, &ind) & 0x0F;
-		raw.obs[i].cp_stdev = ubx_get_X1(msg, &ind) & 0x0F;
-		raw.obs[i].do_stdev = ubx_get_X1(msg, &ind) & 0x0F;
+		raw->obs[i].freq_id = ubx_get_U1(msg, &ind);
+		raw->obs[i].locktime = ubx_get_U2(msg, &ind);
+		raw->obs[i].cno = ubx_get_U1(msg, &ind);
+		raw->obs[i].pr_stdev = ubx_get_X1(msg, &ind) & 0x0F;
+		raw->obs[i].cp_stdev = ubx_get_X1(msg, &ind) & 0x0F;
+		raw->obs[i].do_stdev = ubx_get_X1(msg, &ind) & 0x0F;
 		flags = ubx_get_X1(msg, &ind);
-		raw.obs[i].pr_valid = flags & 0x01;
-		raw.obs[i].cp_valid = flags & 0x02;
-		raw.obs[i].half_cyc_valid = flags & 0x04;
-		raw.obs[i].half_cyc_sub = flags & 0x08;
+		raw->obs[i].pr_valid = flags & 0x01;
+		raw->obs[i].cp_valid = flags & 0x02;
+		raw->obs[i].half_cyc_valid = flags & 0x04;
+		raw->obs[i].half_cyc_sub = flags & 0x08;
 		ind += 1;
 	}
 
 	if (rx_rawx) {
-		rx_rawx(&raw);
+		rx_rawx(raw);
 	}
 
 	if (m_print_next_rawx) {
@@ -1554,43 +1574,53 @@ static void ubx_decode_rawx(uint8_t *msg, int len) {
 				"num_meas: %d\n"
 				"pr_0: %.3f\n"
 				"pr_1: %.3f\n",
-				raw.rcv_tow, raw.week, raw.leap_sec, raw.num_meas,
-				raw.obs[0].pr_mes, raw.obs[1].pr_mes);
+				raw->rcv_tow, raw->week, raw->leap_sec, raw->num_meas,
+				raw->obs[0].pr_mes, raw->obs[1].pr_mes);
 	}
+
+	free(raw);
 }
 
 static void ubx_decode_nav_sat(uint8_t *msg, int len) {
 	(void)len;
 
-	static ubx_nav_sat sat; // NOTE: Store on heap.
-	int ind = 0;
-
-	sat.i_tow_ms = ubx_get_U4(msg, &ind);
-	ubx_get_U1(msg, &ind);
-	sat.num_sv = ubx_get_U1(msg, &ind);
-	ubx_get_U1(msg, &ind);
-	ubx_get_U1(msg, &ind);
-
-	if (sat.num_sv > 128) {
-		sat.num_sv = 128;
+	if (!rx_nav_sat && !m_print_next_nav_sat) {
+		return;
 	}
 
-	for (int i = 0;i < sat.num_sv;i++) {
-		sat.sats[i].gnss_id = ubx_get_U1(msg, &ind);
-		sat.sats[i].sv_id = ubx_get_U1(msg, &ind);
-		sat.sats[i].cno = ubx_get_U1(msg, &ind);
-		sat.sats[i].elev = ubx_get_I1(msg, &ind);
-		sat.sats[i].azim = ubx_get_I2(msg, &ind);
-		sat.sats[i].pr_res = (float)ubx_get_I2(msg, &ind) * 0.1;
+	ubx_nav_sat *sat = calloc(1, sizeof(ubx_nav_sat));
+	if (!sat) {
+		return;
+	}
+
+	int ind = 0;
+
+	sat->i_tow_ms = ubx_get_U4(msg, &ind);
+	ubx_get_U1(msg, &ind);
+	sat->num_sv = ubx_get_U1(msg, &ind);
+	ubx_get_U1(msg, &ind);
+	ubx_get_U1(msg, &ind);
+
+	if (sat->num_sv > 128) {
+		sat->num_sv = 128;
+	}
+
+	for (int i = 0;i < sat->num_sv;i++) {
+		sat->sats[i].gnss_id = ubx_get_U1(msg, &ind);
+		sat->sats[i].sv_id = ubx_get_U1(msg, &ind);
+		sat->sats[i].cno = ubx_get_U1(msg, &ind);
+		sat->sats[i].elev = ubx_get_I1(msg, &ind);
+		sat->sats[i].azim = ubx_get_I2(msg, &ind);
+		sat->sats[i].pr_res = (float)ubx_get_I2(msg, &ind) * 0.1;
 		uint32_t flags = ubx_get_X4(msg, &ind);
-		sat.sats[i].quality = (flags >> 0) & 0x07;
-		sat.sats[i].used = (flags >> 3) & 0x01;
-		sat.sats[i].health = (flags >> 4) & 0x03;
-		sat.sats[i].diffcorr = (flags >> 6) & 0x01;
+		sat->sats[i].quality = (flags >> 0) & 0x07;
+		sat->sats[i].used = (flags >> 3) & 0x01;
+		sat->sats[i].health = (flags >> 4) & 0x03;
+		sat->sats[i].diffcorr = (flags >> 6) & 0x01;
 	}
 
 	if (rx_nav_sat) {
-		rx_nav_sat(&sat);
+		rx_nav_sat(sat);
 	}
 
 	if (m_print_next_nav_sat) {
@@ -1605,8 +1635,8 @@ static void ubx_decode_nav_sat(uint8_t *msg, int len) {
 		int visibleGal = 0;
 		int visibleBds = 0;
 
-		for (int i = 0;i < sat.num_sv;i++) {
-			ubx_nav_sat_info s = sat.sats[i];
+		for (int i = 0;i < sat->num_sv;i++) {
+			ubx_nav_sat_info s = sat->sats[i];
 
 			if (s.gnss_id == 0) {
 				visibleGps++;
@@ -1645,6 +1675,8 @@ static void ubx_decode_nav_sat(uint8_t *msg, int len) {
 				visibleGps + visibleGlo + visibleGal + visibleBds,
 				satsGps + satsGlo + satsGal + satsBds);
 	}
+
+	free(sat);
 }
 
 static void ubx_decode_cfg_gnss(uint8_t *msg, int len) {

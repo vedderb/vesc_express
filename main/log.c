@@ -19,6 +19,7 @@
 
 #include "log.h"
 #include "conf_general.h"
+#include "commands.h"
 #include "nmea.h"
 
 #include "esp_vfs_fat.h"
@@ -67,7 +68,9 @@ static sd_pwr_ctrl_handle_t m_sd_power = NULL;
 #endif
 static spi_nand_flash_device_t *nand_flash_device_handle = 0;
 
-static volatile log_header m_headers[LOG_MAX_FIELDS];
+// Allocated by log_prepare, as most boards never log
+static volatile log_header *m_headers = 0;
+static bool m_task_created = false;
 
 static log_header m_header_ts;
 static log_header m_header_ts_gnss;
@@ -497,18 +500,31 @@ esp_err_t log_storage_info(size_t *total, size_t *used) {
 	return esp_spiffs_info("storage", total, used);
 }
 
-bool log_init(void) {
-	for (int i = 0;i < LOG_MAX_FIELDS;i++) {
-		sprintf((char*)m_headers[i].key, "key_h%d", i);
-		sprintf((char*)m_headers[i].name, "name_h%d", i);
-		strcpy((char*)m_headers[i].unit, "");
-		m_headers[i].precision = 2;
-		m_headers[i].is_relative = false;
-		m_headers[i].is_timestamp = false;
-		m_headers[i].value = 0.0;
-		m_headers[i].updated = false;
+// Allocate the headers and start the log task if needed. False if out of memory
+static bool log_prepare(void) {
+	if (!m_headers) {
+		log_header *headers = calloc(LOG_MAX_FIELDS, sizeof(log_header));
+		if (!headers) {
+			return false;
+		}
+
+		for (int i = 0;i < LOG_MAX_FIELDS;i++) {
+			sprintf(headers[i].key, "key_h%d", i);
+			sprintf(headers[i].name, "name_h%d", i);
+			headers[i].precision = 2;
+		}
+
+		m_headers = headers;
 	}
 
+	if (!m_task_created) {
+		m_task_created = xTaskCreatePinnedToCore(log_task, "log", 3072, NULL, 8, NULL, tskNO_AFFINITY) == pdPASS;
+	}
+
+	return m_task_created;
+}
+
+bool log_init(void) {
 	// Special headers
 	strcpy(m_header_ts.key, "t_day");
 	strcpy(m_header_ts.name, "Time");
@@ -573,8 +589,6 @@ bool log_init(void) {
 	m_header_hvel.value = 0.0;
 	m_header_hvel.updated = false;
 
-	xTaskCreatePinnedToCore(log_task, "log", 3072, NULL, 8, NULL, tskNO_AFFINITY);
-
 	return true;
 }
 
@@ -592,6 +606,11 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 	switch (packet_id) {
 	case COMM_LOG_START: {
 		if (m_field_num > 0) {
+			break;
+		}
+
+		if (!log_prepare()) {
+			commands_printf("Not enough memory for logging");
 			break;
 		}
 
@@ -614,16 +633,16 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 	case COMM_LOG_CONFIG_FIELD: {
 		int32_t ind = 0;
 		int field_ind = buffer_get_int16(data, &ind);
-		if (field_ind >= 0 && field_ind < LOG_MAX_FIELDS) {
-			strncpy((char*)m_headers[field_ind].key, (char*)data + ind, sizeof(m_headers[field_ind].key));
+		if (field_ind >= 0 && field_ind < LOG_MAX_FIELDS && log_prepare()) {
+			strncpy((char*)m_headers[field_ind].key, (char*)data + ind, sizeof(m_headers[field_ind].key) - 1);
 			m_headers[field_ind].key[sizeof(m_headers[field_ind].key) - 1] = '\0';
 			ind += strlen((char*)(data + ind)) + 1;
 
-			strncpy((char*)m_headers[field_ind].name, (char*)data + ind, sizeof(m_headers[field_ind].name));
+			strncpy((char*)m_headers[field_ind].name, (char*)data + ind, sizeof(m_headers[field_ind].name) - 1);
 			m_headers[field_ind].name[sizeof(m_headers[field_ind].name) - 1] = '\0';
 			ind += strlen((char*)(data + ind)) + 1;
 
-			strncpy((char*)m_headers[field_ind].unit, (char*)data + ind, sizeof(m_headers[field_ind].unit));
+			strncpy((char*)m_headers[field_ind].unit, (char*)data + ind, sizeof(m_headers[field_ind].unit) - 1);
 			m_headers[field_ind].unit[sizeof(m_headers[field_ind].unit) - 1] = '\0';
 			ind += strlen((char*)(data + ind)) + 1;
 
@@ -637,7 +656,7 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 		int32_t ind = 0;
 		int field_ind = buffer_get_int16(data, &ind);
 
-		if (field_ind < 0) {
+		if (field_ind < 0 || !m_headers) {
 			break;
 		}
 
@@ -652,7 +671,7 @@ void log_process_packet(unsigned char *data, unsigned int len) {
 		int32_t ind = 0;
 		int field_ind = buffer_get_int16(data, &ind);
 
-		if (field_ind < 0) {
+		if (field_ind < 0 || !m_headers) {
 			break;
 		}
 
